@@ -151,8 +151,38 @@ const DEPTH_AWARE_BLUR_SHADER = `
   }
 `;
 
+const SUN_SHAFT_SHADER = `
+  varying vec2 vUv;
+  uniform sampler2D tColor;
+  uniform sampler2D tDepth;
+  uniform vec2 uSunScreen;
+  uniform float uAspect;
+
+  const int STEPS = 20;
+
+  void main() {
+    vec2 toSun = uSunScreen - vUv;
+    float reach = length(toSun * vec2(uAspect, 1.0));
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < STEPS; i++) {
+      float progress = (float(i) + noise) / float(STEPS);
+      vec2 uv = vUv + toSun * progress * 0.92;
+      float isSky = step(0.999999, texture2D(tDepth, uv).x);
+      sum += min(texture2D(tColor, uv).rgb, vec3(5.0)) * isSky * progress;
+    }
+    gl_FragColor = vec4(sum / float(STEPS) * exp(-reach * 2.4), 1.0);
+  }
+`;
+
 const FINAL_SHADER = `
   varying vec2 vUv;
+  uniform sampler2D tShafts;
+  uniform float uShafts;
+  uniform float uContrast;
+  uniform vec3 uHighlights;
+  uniform vec3 uShadows;
+  uniform vec3 uSubject;
   uniform sampler2D tColor;
   uniform sampler2D tBloom;
   uniform sampler2D tAO;
@@ -207,15 +237,41 @@ const FINAL_SHADER = `
     return mix(color, color * transmittance + inscatter, uUnder);
   }
 
-  vec3 blurTowardsEdges(vec3 color, vec2 uv) {
-    vec2 outward = uv - 0.5;
-    float edge = smoothstep(0.22, 0.75, length(outward));
-    vec2 stretch = outward * edge * uSpeedBlur * 0.13;
+  float belongsToSurfer(vec2 uv) {
+    float nearSurfer = 1.0 - smoothstep(0.2, 0.34, length((uv - uSubject.xy) * vec2(uAspect, 1.0)) * uSubject.z / 5.2);
+    float sameDepth = 1.0 - smoothstep(0.9, 1.5, abs(linearDepth(texture2D(tDepth, uv).x) - uSubject.z));
+    return nearSurfer * sameDepth;
+  }
+
+  vec3 blurAroundSurfer(vec3 color, vec2 uv) {
+    vec2 outward = uv - uSubject.xy;
+    float edge = smoothstep(0.12, 0.7, length(outward));
+    vec2 stretch = outward * edge * uSpeedBlur * 0.16 * (1.0 - belongsToSurfer(uv));
     vec3 sum = color;
+    float total = 1.0;
     for (int i = 1; i <= 6; i++) {
-      sum += min(texture2D(tColor, uv - stretch * float(i) / 6.0).rgb, vec3(40.0));
+      vec2 sampleUv = uv - stretch * float(i) / 6.0;
+      float weight = 1.0 - belongsToSurfer(sampleUv);
+      sum += min(texture2D(tColor, sampleUv).rgb, vec3(40.0)) * weight;
+      total += weight;
     }
-    return sum / 7.0;
+    return sum / total;
+  }
+
+  vec3 softShafts(vec2 uv) {
+    vec2 texel = 1.0 / vec2(textureSize(tShafts, 0));
+    vec3 sum = texture2D(tShafts, uv + texel * vec2(-1.0, -1.0)).rgb;
+    sum += texture2D(tShafts, uv + texel * vec2(1.0, -1.0)).rgb;
+    sum += texture2D(tShafts, uv + texel * vec2(-1.0, 1.0)).rgb;
+    sum += texture2D(tShafts, uv + texel).rgb;
+    return sum * 0.25;
+  }
+
+  vec3 gradeColor(vec3 color) {
+    float brightness = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    vec3 tinted = color * mix(uShadows, uHighlights, smoothstep(0.12, 0.72, brightness));
+    vec3 clamped = clamp(tinted, 0.0, 1.0);
+    return mix(clamped, clamped * clamped * (3.0 - 2.0 * clamped), uContrast);
   }
 
   vec3 encodeSrgb(vec3 color) {
@@ -230,7 +286,7 @@ const FINAL_SHADER = `
     }
     vec3 color = texture2D(tColor, uv).rgb;
     if (uSpeedBlur > 0.01) {
-      color = blurTowardsEdges(color, uv);
+      color = blurAroundSurfer(color, uv);
     }
     if (uAO > 0.5) {
       color *= mix(vec3(1.0), vec3(texture2D(tAO, uv).x), 0.8);
@@ -239,18 +295,31 @@ const FINAL_SHADER = `
       color = applyWater(color, uv);
     }
     color += texture2D(tBloom, uv).rgb * uBloom * (1.0 + 2.0 * uUnder);
+    if (uShafts > 0.001) {
+      color += softShafts(uv) * uShafts;
+    }
     color = toneMapAces(color * uExposure);
     vec2 fromCenter = (vUv - 0.5) * vec2(1.0, 0.86);
     color *= 1.0 - dot(fromCenter, fromCenter) * (0.42 + 0.7 * uUnder);
-    color = encodeSrgb(color);
+    color = gradeColor(encodeSrgb(color));
     vec2 grainSeed = gl_FragCoord.xy + fract(uTime) * 61.0;
     color += (fract(sin(dot(grainSeed, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.010;
     gl_FragColor = vec4(color * (1.0 - uFade), 1.0);
   }
 `;
 
-interface GradeParams {
+interface Look {
   exposure: number;
+  sunShafts: number;
+  contrast: number;
+  highlights: [number, number, number];
+  shadows: [number, number, number];
+}
+
+interface GradeParams {
+  look: Look;
+  sunDirection: Vector3;
+  subject: Vector3;
   underwater: number;
   time: number;
   water: Vector3;
@@ -310,6 +379,11 @@ export class PostProcessing {
   private occlusionTarget = createOcclusionTarget();
   private blurredOcclusionTarget = createOcclusionTarget();
   private bloomTargets = Array.from({ length: BLOOM_LEVELS }, createBloomTarget);
+  private shaftTarget = createBloomTarget();
+  private shaftStrength = 0;
+  private readonly sunOnScreen = new Vector3();
+  private readonly subjectOnScreen = new Vector3();
+  private readonly viewDirection = new Vector3();
   private gradedTarget = createGradedTarget();
   private bloomDownPass = createPass(
     {
@@ -345,8 +419,23 @@ export class PostProcessing {
     },
     DEPTH_AWARE_BLUR_SHADER,
   );
+  private shaftPass = createPass(
+    {
+      tColor: { value: null },
+      tDepth: { value: null },
+      uSunScreen: { value: new Vector2() },
+      uAspect: { value: 1.7 },
+    },
+    SUN_SHAFT_SHADER,
+  );
   private finalPass = createPass(
     {
+      tShafts: { value: null },
+      uShafts: { value: 0 },
+      uContrast: { value: 0 },
+      uHighlights: { value: new Vector3(1, 1, 1) },
+      uShadows: { value: new Vector3(1, 1, 1) },
+      uSubject: { value: new Vector3(0.5, 0.5, 5) },
       tColor: { value: null },
       tBloom: { value: null },
       tAO: { value: null },
@@ -390,6 +479,7 @@ export class PostProcessing {
     this.height = height;
     this.sceneTarget.setSize(width, height);
     this.gradedTarget.setSize(width, height);
+    this.shaftTarget.setSize(Math.max(2, width >> 2), Math.max(2, height >> 2));
     this.occlusionTarget.setSize(width >> 1, height >> 1);
     this.blurredOcclusionTarget.setSize(width >> 1, height >> 1);
     this.bloomTargets.forEach((target, level) => {
@@ -410,6 +500,7 @@ export class PostProcessing {
     if (this.useBloom) {
       this.renderBloom();
     }
+    this.renderShafts(camera, grade);
     this.renderFinal(camera, grade);
     this.renderAntialiased();
     renderer.autoClear = previousAutoClear;
@@ -421,6 +512,8 @@ export class PostProcessing {
     this.blurredOcclusionTarget.dispose();
     this.bloomTargets.forEach((target) => target.dispose());
     this.gradedTarget.dispose();
+    this.shaftTarget.dispose();
+    this.shaftPass.dispose();
     this.bloomDownPass.dispose();
     this.bloomUpPass.dispose();
     this.occlusionPass.dispose();
@@ -482,15 +575,55 @@ export class PostProcessing {
     }
   }
 
+  private renderShafts(camera: PerspectiveCamera, grade: GradeParams): void {
+    this.shaftStrength = this.useBloom ? this.shaftVisibility(camera, grade) * grade.look.sunShafts : 0;
+    if (this.shaftStrength < 0.001) {
+      return;
+    }
+    const uniforms = this.shaftPass.uniforms;
+    uniforms.tColor.value = this.sceneTarget.texture;
+    uniforms.tDepth.value = this.sceneTarget.depthTexture;
+    uniforms.uSunScreen.value.set(this.sunOnScreen.x * 0.5 + 0.5, this.sunOnScreen.y * 0.5 + 0.5);
+    uniforms.uAspect.value = this.width / this.height;
+    this.draw(this.shaftPass, this.shaftTarget);
+  }
+
+  private shaftVisibility(camera: PerspectiveCamera, grade: GradeParams): number {
+    const facing = camera.getWorldDirection(this.viewDirection).dot(grade.sunDirection);
+    if (facing <= 0.2 || grade.underwater > 0.5) {
+      return 0;
+    }
+    this.sunOnScreen.copy(camera.position).addScaledVector(grade.sunDirection, camera.far * 0.5).project(camera);
+    const offCenter = Math.max(Math.abs(this.sunOnScreen.x), Math.abs(this.sunOnScreen.y));
+    return Math.min(1, Math.max(0, (2 - offCenter) / 1.1));
+  }
+
+  private placeSubject(camera: PerspectiveCamera, subject: Vector3): void {
+    const distance = camera.position.distanceTo(subject);
+    const screen = this.subjectOnScreen.copy(subject).project(camera);
+    this.finalPass.uniforms.uSubject.value.set(screen.x * 0.5 + 0.5, screen.y * 0.5 + 0.5, distance);
+  }
+
+  private applyLook(look: Look): void {
+    const uniforms = this.finalPass.uniforms;
+    uniforms.uExposure.value = look.exposure;
+    uniforms.uContrast.value = look.contrast;
+    uniforms.uHighlights.value.fromArray(look.highlights);
+    uniforms.uShadows.value.fromArray(look.shadows);
+  }
+
   private renderFinal(camera: PerspectiveCamera, grade: GradeParams): void {
     const uniforms = this.finalPass.uniforms;
+    this.applyLook(grade.look);
+    this.placeSubject(camera, grade.subject);
+    uniforms.tShafts.value = this.shaftTarget.texture;
+    uniforms.uShafts.value = this.shaftStrength;
     uniforms.tColor.value = this.sceneTarget.texture;
     uniforms.tBloom.value = this.bloomTargets[0].texture;
     uniforms.tAO.value = this.blurredOcclusionTarget.texture;
     uniforms.tDepth.value = this.sceneTarget.depthTexture;
     uniforms.uBloom.value = this.useBloom ? BLOOM_STRENGTH : 0;
     uniforms.uAO.value = this.useOcclusion ? 1 : 0;
-    uniforms.uExposure.value = grade.exposure;
     uniforms.uUnder.value = grade.underwater;
     uniforms.uTime.value = grade.time;
     uniforms.uFade.value = grade.fade;

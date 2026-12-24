@@ -1,7 +1,8 @@
+import { clamp01 } from '../core/math';
 import type { BoardTelemetry } from '../physics/BoardPhysics';
 import type { Grab, Landing } from '../player/AirTrick';
 
-export type ManeuverName =
+type ManeuverName =
   | 'Bottom turn'
   | 'Top turn'
   | 'Snap'
@@ -53,8 +54,6 @@ const BASE_POINTS: Record<ManeuverName, number> = {
 };
 
 const FULL_SPIN = 5.2;
-
-const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
 
 const toDegrees = (radians: number) => (radians * 180) / Math.PI;
 

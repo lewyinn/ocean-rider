@@ -5,7 +5,8 @@ const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
 const uiRoot = document.querySelector<HTMLElement>('#ui')!;
 
 const WEBGL_MISSING =
-  'Ocean Rider needs WebGL 2. Turn on hardware acceleration or try a current version of Chrome, Edge, Firefox or Safari.';
+  'Ocean Rider needs WebGL 2. Turn on hardware acceleration ' +
+  'or try a current version of Chrome, Edge, Firefox or Safari.';
 const LOAD_FAILED = 'The game files could not be loaded. Check the connection and reload the page.';
 
 function showFatalMessage(message: string): void {

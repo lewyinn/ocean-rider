@@ -1,25 +1,66 @@
 import { Vector3 } from 'three';
+import { approach, clamp } from '../core/math';
 import { BoardPhysics, neutralInput, type BoardInput } from '../physics/BoardPhysics';
 import { WaveField, type Wave } from '../waves/WaveField';
+import type { GroundPoint } from '../world/beachLayout';
 import { AirTrick, type Grab, type Landing } from './AirTrick';
+import { BeachWalk, stillWaterDepth, type Footfall } from './BeachWalk';
+import { BoatTrip } from './BoatTrip';
 import { Pump } from './Pump';
 import { Stamina } from './Stamina';
 
-export type PlayerState = 'READY' | 'PADDLING' | 'POPUP' | 'RIDING' | 'AIRBORNE' | 'WIPEOUT' | 'SWIMMING';
+export type PlayerState =
+  | 'READY'
+  | 'PADDLING'
+  | 'POPUP'
+  | 'RIDING'
+  | 'AIRBORNE'
+  | 'WIPEOUT'
+  | 'SWIMMING'
+  | 'WALKING'
+  | 'BOATING';
 
 const FLOW: Record<PlayerState, PlayerState[]> = {
   READY: ['PADDLING'],
-  PADDLING: ['POPUP', 'WIPEOUT', 'READY'],
+  PADDLING: ['POPUP', 'WIPEOUT', 'WALKING', 'READY'],
   POPUP: ['RIDING', 'WIPEOUT', 'READY'],
-  RIDING: ['AIRBORNE', 'WIPEOUT', 'PADDLING', 'READY'],
+  RIDING: ['AIRBORNE', 'WIPEOUT', 'PADDLING', 'WALKING', 'READY'],
   AIRBORNE: ['RIDING', 'WIPEOUT', 'READY'],
   WIPEOUT: ['SWIMMING', 'READY'],
-  SWIMMING: ['PADDLING', 'READY'],
+  SWIMMING: ['PADDLING', 'WALKING', 'READY'],
+  WALKING: ['PADDLING', 'BOATING', 'READY'],
+  BOATING: ['PADDLING', 'READY'],
 };
 
 const HARD_IMPACT = 4.5;
 const LOOSE_RAIL_SLIP = 4;
 const LANDING_RECOVERY_SECONDS = 1;
+const REALIGN_SECONDS = 0.5;
+const TIPPED_SECONDS = 0.6;
+const LOWEST_BALANCE = 0.12;
+const BIG_AIR_SECONDS = 0.9;
+const TAKEOFF_SECONDS = 0.4;
+const STAND_UP_MEMORY_SECONDS = 0.6;
+const SECONDS_UNDER_WATER = 1.7;
+const LONGEST_WIPEOUT_SECONDS = 5;
+const SURFACED_DEPTH = 0.4;
+const REMOUNT_SECONDS = 0.9;
+const LIP_HIT_DRAIN = 3;
+const WHITEWATER_DRAIN = { start: 6, thinnestFoam: 0.3, perSecond: 1.05, crouchRelief: 0.7 };
+const STRUCK = { start: 3, end: 14, foam: 0.5, reach: 1.2, smallestWave: 1.2, seconds: 0.25, graceSeconds: 3 };
+const WADING = {
+  standUp: 0.65,
+  aground: 0.35,
+  launch: 0.3,
+  afloat: 1,
+  launchSeconds: 3,
+  runningSpeed: 2.4,
+  runningDepth: 0.36,
+  jumpSeconds: 0.22,
+};
+
+const JUMP_OFF_SPEED_SHARE = 0.3;
+const TOWARDS_BEACH = 0;
 
 export interface Intent {
   steer: number;
@@ -52,6 +93,8 @@ export interface PlayerEvents {
   rideEnd(completed: boolean): void;
   landing(landing: Landing): void;
   splash(strength: number, kind: SplashKind): void;
+  footstep(footfall: Footfall): void;
+  boarding(boat: GroundPoint): void;
   hint(text: string): void;
 }
 
@@ -63,7 +106,7 @@ interface IncomingWave {
 
 function ease(dt: number, current: number, target: number, riseRate: number, fallRate = riseRate): number {
   const rate = Math.abs(target) > Math.abs(current) ? riseRate : fallRate;
-  return current + (target - current) * (1 - Math.exp(-rate * dt));
+  return current + (target - current) * approach(rate, dt);
 }
 
 export class PlayerController {
@@ -83,6 +126,8 @@ export class PlayerController {
   difficulty = 1;
   readonly stamina = new Stamina();
   readonly trick = new AirTrick();
+  readonly walk = new BeachWalk();
+  readonly boat = new BoatTrip();
 
   private readonly pump = new Pump();
   private maneuverTimeLeft = 0;
@@ -92,9 +137,12 @@ export class PlayerController {
   private lostTime = 0;
   private recoveryTimeLeft = 0;
   private tippedTime = 0;
+  private struckTime = 0;
   private idleTime = 0;
   private strokeTime = 0;
   private standHintCooldown = 0;
+  private standUpRequestLeft = 0;
+  private lastJumpTime = -Infinity;
   private readonly head = new Vector3();
   private readonly fwd = new Vector3();
   private readonly up = new Vector3();
@@ -110,7 +158,11 @@ export class PlayerController {
     return this.state === 'RIDING' || this.state === 'AIRBORNE' || this.state === 'POPUP';
   }
 
-  reset(x: number, z = -330): void {
+  get isInWhitewater(): boolean {
+    return this.state === 'RIDING' && this.whitewaterDrain() > 0;
+  }
+
+  reset(x: number, z: number): void {
     if (this.isRiding) this.ev.rideEnd(false);
     this.board.setMode('prone');
     this.board.place(x, z, 0);
@@ -119,7 +171,9 @@ export class PlayerController {
     this.popup = 0;
     this.lostTime = 0;
     this.idleTime = 0;
+    this.standUpRequestLeft = 0;
     this.stamina.reset();
+    this.boat.beach();
     this.clearRideState();
     if (this.state !== 'READY') {
       const from = this.state;
@@ -145,6 +199,7 @@ export class PlayerController {
   step(dt: number, it: Intent): void {
     const { board } = this;
     this.stateTime += dt;
+    this.boat.step(dt, this.waves);
     this.fwd.set(0, 0, 1).applyQuaternion(board.rotation);
     this.up.set(0, 1, 0).applyQuaternion(board.rotation);
     const wave = this.waves.waveAt(board.position.x, board.position.z);
@@ -172,7 +227,20 @@ export class PlayerController {
       case 'SWIMMING':
         this.stepSwimming(wave);
         break;
+      case 'WALKING':
+        this.stepWalking(dt, it);
+        break;
+      case 'BOATING':
+        this.stepBoating(it);
+        break;
     }
+  }
+
+  setSail(x: number): void {
+    this.walk.seat = null;
+    this.boat.setSail(x, this.waves);
+    this.board.carry(this.boat.position, this.boat.rotation);
+    this.go('BOATING');
   }
 
   wipeout(reason: string, energy: number): void {
@@ -180,7 +248,7 @@ export class PlayerController {
     const wasRiding = this.isRiding;
     const v = this.board.velocity;
     const kick = this.tmp.set(v.x * 0.15 + (Math.random() - 0.5) * 2, 1.6 * energy, 1.2 * energy).clone();
-    this.board.eject(kick);
+    this.board.eject(kick, SECONDS_UNDER_WATER * energy);
     this.clearRideState();
     this.balance = 0;
     this.go('WIPEOUT');
@@ -204,6 +272,7 @@ export class PlayerController {
     this.recoveryTimeLeft = 0;
     this.input.pump = 0;
     this.input.spinRate = 0;
+    this.input.realign = false;
     this.pump.reset();
     this.trick.reset();
   }
@@ -220,13 +289,115 @@ export class PlayerController {
     input.release = 0;
 
     const forwardSpeed = board.velocity.dot(this.fwd);
-    const isCarried = !!wave && forwardSpeed > wave.c * 0.62 && tel.rel > 0.08;
-    this.canStand = isCarried && tel.k < 6 && this.fwd.z > 0.2;
+    const isCarried = !!wave && forwardSpeed > wave.c * 0.5 && tel.rel > 0.05;
+    this.canStand = isCarried && tel.k < 6 && this.fwd.z > 0.1;
     this.updateWaiting(dt, it, forwardSpeed, wave);
     this.updatePaddleStroke(dt);
-    if (it.space) this.tryStandUp(wave);
     this.standHintCooldown -= dt;
-    if (this.up.y < 0.25 && wave && tel.k > 0) this.wipeout('Caught by the lip', 0.8);
+    this.updateStandUpRequest(dt, it, wave);
+    if (this.up.y < 0.25 && wave && tel.k > 0 && tel.k < 6) this.wipeout('Caught by the lip', 0.8);
+    this.checkStruckByWave(dt, it, wave);
+    if (this.state === 'PADDLING' && this.isAshore()) this.startWalking(board.position, this.headingOfBoard());
+  }
+
+  private checkStruckByWave(dt: number, it: Intent, wave: Wave | null): void {
+    const isStruck = !!wave && this.stateTime > STRUCK.graceSeconds && this.isUnderBreakingWave(it, wave);
+    this.struckTime = isStruck ? this.struckTime + dt : 0;
+    if (this.struckTime > STRUCK.seconds) this.wipeout('Hit by the breaking wave', 1);
+  }
+
+  private isUnderBreakingWave(it: Intent, wave: Wave): boolean {
+    const { tel, position, velocity } = this.board;
+    const isDivingThrough = it.forward && this.fwd.z < 0.35;
+    const isCarriedAlong = velocity.z > wave.c * 0.5;
+    if (isDivingThrough || isCarriedAlong || tel.foam < STRUCK.foam) return false;
+    const isBroken = tel.k > STRUCK.start && tel.k < STRUCK.end;
+    const isTall = WaveField.heightAt(wave, position.x) > STRUCK.smallestWave;
+    return isBroken && isTall && WaveField.metresAhead(wave, position.x, position.z) < STRUCK.reach * wave.H;
+  }
+
+  private headingOfBoard(): number {
+    return Math.atan2(this.fwd.x, this.fwd.z);
+  }
+
+  private isAshore(): boolean {
+    const { x, z } = this.board.position;
+    const depth = stillWaterDepth(x, z);
+    const isHeadingIn = this.fwd.z > 0;
+    if (isHeadingIn) return depth < WADING.standUp;
+    return depth < WADING.aground && this.stateTime > WADING.launchSeconds;
+  }
+
+  private startWalking(from: Vector3, heading: number, speed = 0): void {
+    this.board.setMode('carried');
+    this.walk.begin(from.x, from.z, heading, speed);
+    this.board.carry(this.walk.position, this.walk.rotation);
+    Object.assign(this.input, neutralInput());
+    this.balance = 1;
+    this.canStand = false;
+    this.sitting = false;
+    this.standUpRequestLeft = 0;
+    this.go('WALKING');
+  }
+
+  private stepWalking(dt: number, it: Intent): void {
+    const { walk } = this;
+    const stepsTaken = Math.floor(walk.stride * 2);
+    walk.step(dt, it, this.waves.time);
+    this.board.carry(walk.position, walk.rotation);
+    this.standHintCooldown -= dt;
+    if (walk.seat) return;
+    if (Math.floor(walk.stride * 2) !== stepsTaken) this.ev.footstep(walk.footfall);
+    const seat = it.snap ? walk.nearbySeat() : null;
+    const boat = it.snap ? this.boat.nearbyBoat(walk.position) : null;
+    if (seat) walk.sit(seat);
+    else if (boat) this.ev.boarding(boat);
+    else if (this.wantsToLaunch(it)) this.launchFromBeach();
+    else if (it.space) this.hint('Run into the sea to jump on your board');
+  }
+
+  private wantsToLaunch(it: Intent): boolean {
+    const { walk } = this;
+    if (walk.waterDepth > WADING.afloat) return true;
+    if (!walk.isFacingSea) return false;
+    const isRunningIn = walk.speed > WADING.runningSpeed && walk.waterDepth > WADING.runningDepth;
+    return isRunningIn || (it.space && walk.waterDepth > WADING.launch);
+  }
+
+  private launchFromBeach(): void {
+    const { position, heading, speed } = this.walk;
+    const reach = speed * WADING.jumpSeconds;
+    const x = position.x + Math.sin(heading) * reach;
+    const z = position.z + Math.cos(heading) * reach;
+    this.board.setMode('prone');
+    this.board.place(x, z, heading, speed);
+    this.idleTime = 0;
+    this.go('PADDLING');
+    if (speed > WADING.runningSpeed) this.ev.splash(0.7, 'launch');
+  }
+
+  private stepBoating(it: Intent): void {
+    const { board, boat } = this;
+    board.carry(boat.position, boat.rotation);
+    if (!boat.hasArrived && !(it.space && boat.canJumpOff)) return;
+    const { x, z } = boat.dropPassenger();
+    board.setMode('prone');
+    if (boat.hasArrived) board.place(x, z, TOWARDS_BEACH);
+    else board.place(x, z, boat.heading, boat.speed * JUMP_OFF_SPEED_SHARE);
+    this.idleTime = 0;
+    this.go('PADDLING');
+    this.ev.splash(0.8, 'launch');
+  }
+
+  private updateStandUpRequest(dt: number, it: Intent, wave: Wave | null): void {
+    if (it.space) this.standUpRequestLeft = STAND_UP_MEMORY_SECONDS;
+    if (this.standUpRequestLeft <= 0) return;
+    if (wave && this.canStand) {
+      this.standUp(wave);
+      return;
+    }
+    this.standUpRequestLeft -= dt;
+    if (this.standUpRequestLeft <= 0) this.hintAboutStandingUp(wave);
   }
 
   private updateWaiting(dt: number, it: Intent, forwardSpeed: number, wave: Wave | null): void {
@@ -247,24 +418,32 @@ export class PlayerController {
     }
   }
 
-  private tryStandUp(wave: Wave | null): void {
-    if (wave && this.canStand) {
-      this.popup = 0;
-      this.balance = 0.8;
-      this.rideTime = 0;
-      this.lostTime = 0;
-      this.board.setMode('stand');
-      this.waves.riding = true;
-      this.go('POPUP');
-      this.ev.rideStart(WaveField.heightAt(wave, this.board.position.x));
-    } else if (this.standHintCooldown <= 0) {
-      this.standHintCooldown = 2.5;
-      this.ev.hint(
-        wave
-          ? 'Not fast enough yet. Hold W and Shift to sprint'
-          : 'Wait for a wave, then paddle with W until it lifts you',
-      );
-    }
+  private standUp(wave: Wave): void {
+    this.popup = 0;
+    this.balance = 0.9;
+    this.rideTime = 0;
+    this.lostTime = 0;
+    this.standUpRequestLeft = 0;
+    this.board.setMode('stand');
+    this.waves.riding = true;
+    this.go('POPUP');
+    this.ev.rideStart(WaveField.heightAt(wave, this.board.position.x));
+  }
+
+  private hintAboutStandingUp(wave: Wave | null): void {
+    if (wave) this.hint('Not fast enough yet. Hold W and Shift to sprint');
+    else this.hint('Wait for a wave, then paddle with W until it lifts you');
+  }
+
+  private hint(text: string): void {
+    if (this.standHintCooldown > 0) return;
+    this.standHintCooldown = 2.5;
+    this.ev.hint(text);
+  }
+
+  private loseBalance(amount: number): void {
+    const floor = Math.min(this.balance, LOWEST_BALANCE);
+    this.balance = Math.max(floor, this.balance - (amount * this.difficulty) / this.board.feel.steadiness);
   }
 
   private stepPopup(dt: number, it: Intent, wave: Wave | null): void {
@@ -286,7 +465,7 @@ export class PlayerController {
     this.maneuverCooldown -= dt;
     this.tryStartManeuver(it);
     const steer = this.advanceManeuver(dt, it.steer);
-    input.steer = ease(dt, input.steer, steer, 7 + 5 * input.drive, 9);
+    input.steer = ease(dt, input.steer, steer, 14, 16);
     input.trim = ease(dt, input.trim, (it.forward ? 1 : 0) - (it.back ? 1 : 0), 5);
     input.crouch = ease(dt, input.crouch, it.shift ? 1 : 0, 8);
     input.paddle = 0;
@@ -305,7 +484,7 @@ export class PlayerController {
     this.maneuverDuration = it.cutback ? 1.35 : 0.6;
     this.maneuverTimeLeft = this.maneuverDuration;
     this.maneuverCooldown = 2;
-    if (this.board.tel.speed < 5) this.balance -= 0.22 * this.difficulty;
+    if (this.board.tel.speed < 5) this.loseBalance(0.15);
   }
 
   private advanceManeuver(dt: number, steer: number): number {
@@ -327,13 +506,13 @@ export class PlayerController {
       this.maneuverPose = null;
       this.maneuverCooldown = 0.35;
     }
-    return Math.max(-1, Math.min(1, steer * 0.4 + this.maneuverDirection * strength));
+    return clamp(steer * 0.4 + this.maneuverDirection * strength, -1, 1);
   }
 
   private stepRiding(dt: number, it: Intent, wave: Wave | null): void {
     const { tel } = this.board;
     this.stepPump(dt, it, wave);
-    if (it.space && tel.wet > 0.1 && !this.board.isLaunching) this.jump();
+    if (it.space && tel.airTime < 0.1 && !this.board.isLaunching) this.jump();
     if (tel.airTime > 0.1) {
       this.input.pump = 0;
       this.pump.reset();
@@ -351,13 +530,13 @@ export class PlayerController {
     const launchSpeed = 1.6 + lipBoost + 0.7 * this.input.crouch;
     const climbSpeed = Math.max(0, board.velocity.y);
     board.pop(Math.max(1.6, launchSpeed - 0.5 * climbSpeed));
+    this.lastJumpTime = this.waves.time;
     this.ev.splash(0.5 + 0.35 * lipBoost, 'launch');
-    this.balance -= 0.05;
   }
 
   private stepPump(dt: number, it: Intent, wave: Wave | null): void {
     const { tel } = this.board;
-    const isOnFace = !!wave && tel.wet > 0.15 && tel.k < 6 && !this.inBarrel;
+    const isOnFace = !!wave && tel.airTime < 0.1 && tel.k < 6 && !this.inBarrel;
     if (this.pump.step(dt, it.shift, isOnFace)) this.ev.splash(0.4, 'turn');
     this.input.pump = this.pump.push;
   }
@@ -365,46 +544,40 @@ export class PlayerController {
   private stepAirborne(dt: number, it: Intent): void {
     const { tel } = this.board;
     this.trick.step(dt, tel.yawRate, it.grab);
-    this.input.spinRate = this.trick.spinRate(it.steer, this.angleOffTravel());
+    this.input.spinRate = this.trick.spinRate(it.steer, this.board.angleOffTravel(), this.stateTime);
     if (tel.airTime === 0) this.land();
-    else if (this.stateTime > 3) this.wipeout('Lost in the air', 1);
-  }
-
-  private angleOffTravel(): number {
-    const { velocity } = this.board;
-    const difference = Math.atan2(this.fwd.x, this.fwd.z) - Math.atan2(velocity.x, velocity.z);
-    return Math.atan2(Math.sin(difference), Math.cos(difference));
+    else if (this.stateTime > 4) this.wipeout('Lost in the air', 1);
   }
 
   private land(): void {
     const { tel } = this.board;
     const { trick } = this;
     const air = this.stateTime + 0.1;
-    const isSideways = trick.landsSideways(this.angleOffTravel());
+    const isSideways = trick.landsSideways(this.board.angleOffTravel());
     const isSoft = tel.align > 0.35 && tel.impact < 14 + 3 * this.input.crouch;
     const isClean = isSoft && !isSideways;
     const isRealJump = air > 0.28;
+    const secondsSinceJump = this.waves.time - this.lastJumpTime;
+    const isBigJump = air > BIG_AIR_SECONDS && secondsSinceJump < air + TAKEOFF_SECONDS;
     if (isRealJump) {
       this.ev.landing({ air, spin: trick.spin, grab: trick.completedGrab, clean: isClean });
       this.ev.splash(Math.min(2.2, 0.4 + tel.impact * 0.18), 'land');
     }
-    if (trick.grab) this.balance -= 0.25 * this.difficulty;
+    if (trick.grab) this.loseBalance(0.2);
     trick.reset();
     this.input.spinRate = 0;
     tel.impact = 0;
-    this.recoveryTimeLeft = isClean ? LANDING_RECOVERY_SECONDS : 0;
+    this.recoveryTimeLeft = LANDING_RECOVERY_SECONDS;
     this.go('RIDING');
     if (isClean || !isRealJump) return;
-    if (air < 0.6) this.balance -= 0.3;
-    else this.wipeout(isSideways ? 'Landed sideways' : 'Missed the landing', 1);
+    if (isSideways && isBigJump) this.wipeout('Landed sideways', 1);
+    else this.loseBalance(0.3);
   }
 
   private stepWipeout(): void {
-    const { board, waves } = this;
     Object.assign(this.input, neutralInput());
-    if (this.stateTime <= 1.9) return;
-    const depth = waves.height(board.swimmer.x, board.swimmer.z) - board.swimmer.y;
-    if (depth < 0.75 || this.stateTime > 5) this.go('SWIMMING');
+    if (this.board.isHeldUnder) return;
+    if (this.board.swimmerDepth() < SURFACED_DEPTH || this.stateTime > LONGEST_WIPEOUT_SECONDS) this.go('SWIMMING');
   }
 
   private stepSwimming(wave: Wave | null): void {
@@ -412,14 +585,16 @@ export class PlayerController {
     Object.assign(this.input, neutralInput());
     const toBoard = this.tmp.copy(board.position).sub(board.swimmer);
     toBoard.y = 0;
-    const distance = toBoard.length();
-    if (this.stateTime > 0.7) board.swim(toBoard.normalize());
-    const hasReachedBoard = distance < 1.25 && this.stateTime > 1.2;
-    if (!hasReachedBoard && this.stateTime <= 9) return;
+    board.swim(toBoard.normalize());
+    if (this.stateTime < REMOUNT_SECONDS) return;
     const isInWhitewater = wave && board.tel.k > 6;
-    if (isInWhitewater && this.stateTime < 9) return;
+    if (isInWhitewater && this.stateTime < 3) return;
+    if (stillWaterDepth(board.swimmer.x, board.swimmer.z) < WADING.standUp) {
+      this.startWalking(board.swimmer, 0);
+      return;
+    }
     board.setMode('prone');
-    board.place(board.swimmer.x, Math.min(board.swimmer.z, -14), 0);
+    board.place(board.swimmer.x, board.swimmer.z, 0);
     this.balance = 1;
     this.idleTime = 0;
     this.go('PADDLING');
@@ -430,15 +605,15 @@ export class PlayerController {
     const { crouch } = this.input;
     this.recoveryTimeLeft = Math.max(0, this.recoveryTimeLeft - dt);
     const isRecovering = this.recoveryTimeLeft > 0;
+    this.input.realign = isRecovering && this.recoveryTimeLeft > LANDING_RECOVERY_SECONDS - REALIGN_SECONDS;
     if (tel.impact > HARD_IMPACT && !isRecovering) {
-      this.balance -= (tel.impact - HARD_IMPACT) * 3 * dt * this.difficulty * (1 - 0.55 * crouch);
+      this.loseBalance((tel.impact - HARD_IMPACT) * 1.5 * dt * (1 - 0.55 * crouch));
     }
     tel.impact = 0;
-    const regain = 0.3 + 0.24 * crouch + 0.1 * Math.min(1, tel.speed / 8);
+    const regain = 0.4 + 0.24 * crouch + 0.1 * Math.min(1, tel.speed / 8);
     const recoveryRelief = isRecovering ? 0.2 : 1;
-    const drain = this.balanceDrain(it) * this.difficulty * (1 - 0.42 * crouch) * recoveryRelief;
-    this.balance = Math.min(1, this.balance + (regain - drain) * dt);
-    if (this.balance <= 0) this.wipeout(this.fallReason(), 0.8);
+    this.loseBalance(this.balanceDrain(it) * 0.6 * (1 - 0.42 * crouch) * recoveryRelief * dt);
+    this.balance = Math.min(1, this.balance + regain * dt);
   }
 
   private balanceDrain(it: Intent): number {
@@ -454,15 +629,6 @@ export class PlayerController {
     return stalling + overLeaning + railSliding + deckMismatch + whitewater + pearling + noseHeavy;
   }
 
-  private fallReason(): string {
-    const { tel } = this.board;
-    if (tel.noseDepth > 0.26) return 'Nose dive';
-    if (tel.k > 6) return 'Swallowed by whitewater';
-    if (tel.speed < 3.5) return 'Stalled and sank';
-    if (tel.slip > LOOSE_RAIL_SLIP) return 'Rail slipped out';
-    return 'Lost balance';
-  }
-
   private checkFall(dt: number, wave: Wave | null): void {
     const { tel } = this.board;
     this.updateHead();
@@ -471,13 +637,26 @@ export class PlayerController {
     this.barrelDepth = this.inBarrel ? Math.max(0, lip.k - 1.2) : 0;
     this.onLip = !!wave && tel.rel > 0.8 && tel.k > -0.6 && tel.k < 9 && tel.wet > 0.05;
     if (lip.hit && lip.k > 1.4) {
-      this.balance -= dt * 2.6 * this.difficulty * (1 - 0.5 * this.input.crouch);
-      if (this.balance <= 0) {
-        this.wipeout('Hit by the lip', 1.2);
-        return;
-      }
+      const drain = LIP_HIT_DRAIN * (1 - 0.5 * this.input.crouch);
+      if (this.isKnockedOff(drain * dt, 'Hit by the lip', 1.2)) return;
     }
+    if (this.isKnockedOff(this.whitewaterDrain() * dt, 'Swallowed by the whitewater', 1)) return;
     this.checkTipped(dt);
+  }
+
+  private isKnockedOff(drain: number, reason: string, energy: number): boolean {
+    if (drain <= 0) return false;
+    this.balance -= (drain * this.difficulty) / this.board.feel.steadiness;
+    if (this.balance > 0) return false;
+    this.wipeout(reason, energy);
+    return true;
+  }
+
+  private whitewaterDrain(): number {
+    const { tel } = this.board;
+    const { start, thinnestFoam, perSecond, crouchRelief } = WHITEWATER_DRAIN;
+    const isInFoam = !this.inBarrel && tel.k > start && tel.foam > thinnestFoam && tel.airTime === 0;
+    return isInFoam ? tel.foam * perSecond * (1 - crouchRelief * this.input.crouch) : 0;
   }
 
   private updateHead(): void {
@@ -490,9 +669,9 @@ export class PlayerController {
 
   private checkTipped(dt: number): void {
     const { tel } = this.board;
-    const isTipped = this.up.y < -0.15 || (tel.align < 0.2 && tel.wet > 0.4);
+    const isTipped = this.recoveryTimeLeft <= 0 && (this.up.y < -0.15 || (tel.align < 0.2 && tel.wet > 0.4));
     this.tippedTime = isTipped ? this.tippedTime + dt : Math.max(0, this.tippedTime - dt * 2);
-    if (this.tippedTime > 0.4) {
+    if (this.tippedTime > TIPPED_SECONDS) {
       this.tippedTime = 0;
       this.wipeout('Lost control of the board', 1);
     }
@@ -500,14 +679,19 @@ export class PlayerController {
 
   private checkEnd(dt: number, wave: Wave | null): void {
     const { tel, position } = this.board;
-    const isBehindWave = wave && position.z < wave.z - 0.6 * wave.H && tel.k < 6;
+    const metresAhead = wave ? WaveField.metresAhead(wave, position.x, position.z) : 0;
+    const isBehindWave = wave && metresAhead < -0.6 * wave.H && tel.k < 6;
     const isRideOver = !wave || isBehindWave || tel.speed < 1.9 || position.z > -26;
     this.lostTime = isRideOver ? this.lostTime + dt : Math.max(0, this.lostTime - dt * 2);
-    if (this.lostTime > 1.6) {
-      this.ev.rideEnd(true);
-      this.clearRideState();
-      this.board.setMode('prone');
-      this.go('PADDLING');
+    const isAshore = this.isAshore();
+    if (this.lostTime <= 1.6 && !isAshore) return;
+    this.ev.rideEnd(true);
+    this.clearRideState();
+    if (isAshore) {
+      this.startWalking(position, this.headingOfBoard(), tel.speed);
+      return;
     }
+    this.board.setMode('prone');
+    this.go('PADDLING');
   }
 }

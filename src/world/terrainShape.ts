@@ -1,15 +1,13 @@
+import { clamp01, lerp, smooth } from '../core/math';
+
+export const COAST_REACH = 2400;
+
+const HEADLAND = { start: 2560, end: 3000, reach: 300, height: 85 };
 const BEACH_WIDTH = 62;
 const BEACH_SLOPE = 0.056;
 const VOLCANO = { x: -1050, z: 2350, radius: 1350, height: 430 };
 
-const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
-const lerp = (from: number, to: number, amount: number) => from + (to - from) * amount;
 const fade = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
-
-export function smooth(from: number, to: number, value: number): number {
-  const t = clamp((value - from) / (to - from), 0, 1);
-  return t * t * (3 - 2 * t);
-}
 
 function hash(x: number, y: number): number {
   let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
@@ -40,8 +38,12 @@ function layeredNoise(x: number, y: number, octaves: number): number {
   return sum;
 }
 
+function headland(x: number): number {
+  return smooth(HEADLAND.start, HEADLAND.end, Math.abs(x));
+}
+
 export function shoreline(x: number): number {
-  return 5 * Math.sin(x * 0.006 + 1) - 70 * smooth(420, 1500, Math.abs(x));
+  return 5 * Math.sin(x * 0.006 + 1) - HEADLAND.reach * headland(x);
 }
 
 function seabedHeight(x: number, z: number, offshore: number): number {
@@ -53,7 +55,13 @@ function seabedHeight(x: number, z: number, offshore: number): number {
 
 function volcanoHeight(x: number, z: number): number {
   const distance = Math.hypot(x - VOLCANO.x, z - VOLCANO.z) / VOLCANO.radius;
-  return VOLCANO.height * Math.pow(clamp(1 - distance, 0, 1), 1.7);
+  return VOLCANO.height * Math.pow(clamp01(1 - distance), 1.7);
+}
+
+function ridgeHeight(x: number, z: number, inland: number): number {
+  const waviness = layeredNoise(x * 0.0015 + 5.3, z * 0.0015 + 2.9, 4) / 0.94;
+  const crest = 1 - Math.abs(2 * waviness - 1);
+  return smooth(420, 1500, inland) * 230 * crest * crest;
 }
 
 function landHeight(x: number, z: number, inland: number): number {
@@ -61,7 +69,8 @@ function landHeight(x: number, z: number, inland: number): number {
   const dune = smooth(BEACH_WIDTH * 0.75, BEACH_WIDTH * 1.3, inland) * (0.6 + 0.8 * noise(x * 0.03, z * 0.03));
   const meadow = smooth(BEACH_WIDTH, BEACH_WIDTH + 160, inland) * 4 * layeredNoise(x * 0.008, z * 0.008, 3);
   const hills = smooth(150, 1100, inland) * (24 + 150 * layeredNoise(x * 0.0019 + 3.1, z * 0.0019 + 1.7, 4));
-  return beach + dune + meadow + hills + volcanoHeight(x, z);
+  const cliffs = headland(x) * smooth(4, 85, inland) * HEADLAND.height * (0.55 + 0.9 * noise(x * 0.012, z * 0.012));
+  return beach + dune + meadow + hills + ridgeHeight(x, z, inland) + cliffs + volcanoHeight(x, z);
 }
 
 export function floorHeight(x: number, z: number): number {

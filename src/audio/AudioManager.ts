@@ -1,6 +1,7 @@
 import { Vector3, type PerspectiveCamera } from 'three';
 import type { AssetLoader } from '../core/AssetLoader';
 import type { WaveField } from '../waves/WaveField';
+import { CoastSounds, type CoastAudioFrame } from './CoastSounds';
 
 type BusName = 'ocean' | 'effects' | 'ambience';
 type Volumes = Record<'master' | BusName, number>;
@@ -17,7 +18,7 @@ interface NearestSurf {
   height: number;
 }
 
-interface AudioFrame {
+interface AudioFrame extends CoastAudioFrame {
   dt: number;
   speed: number;
   wet: boolean;
@@ -27,7 +28,6 @@ interface AudioFrame {
   underwater: number;
   wind: number;
   bird: Vector3;
-  quiet: boolean;
 }
 
 const BUS_NAMES: readonly BusName[] = ['ocean', 'effects', 'ambience'];
@@ -46,6 +46,7 @@ const BARREL_CUTOFF = 5200;
 const UNDERWATER_CUTOFF = 420;
 
 export class AudioManager {
+  readonly coast = new CoastSounds();
   private context: AudioContext | null = null;
   private master!: GainNode;
   private lowpass!: BiquadFilterNode;
@@ -111,6 +112,7 @@ export class AudioManager {
     this.updateLoopVolumes(waves, frame, now);
     this.updateHiss(frame, now);
     this.updateLowpass(frame, now);
+    this.coast.update(camera.position, frame);
   }
 
   suspend(paused: boolean): void {
@@ -132,6 +134,7 @@ export class AudioManager {
     this.createMixer(context);
     this.setVolumes(this.volumes);
     this.createPlaningHiss(context);
+    this.coast.connect(context, this.buses.effects, this.buses.ambience);
     const results = await Promise.allSettled([
       this.startLoop(context, 'ocean', this.buses.ocean, false),
       this.startLoop(context, 'surf', this.buses.ocean, true),

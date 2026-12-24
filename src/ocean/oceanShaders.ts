@@ -172,6 +172,7 @@ uniform vec3 uAbsorb;
 uniform float uRipple;
 uniform float uWhitecaps;
 uniform float uFogDensity;
+uniform float uWaveGlow;
 uniform vec2 uWind;
 uniform mat4 uBoardInv;
 uniform float uCamUnder;
@@ -207,6 +208,7 @@ vec2 rippleSlope(vec2 uv, float dist) {
   vec2 slope = (texture2D(uDetail, uv * 0.043 + wind * 0.021).rg - 0.5) * 0.38;
   slope += (texture2D(uDetail, TURN_A * uv * 0.121 - wind * 0.043).rg - 0.5) * 0.62 * middle;
   slope += (texture2D(uDetail, TURN_B * uv * 0.47 + wind * 0.09).rg - 0.5) * 0.66 * close;
+  slope += (texture2D(uDetail, TURN_A * uv * 1.31 + wind * 0.16).rg - 0.5) * 0.5 * smoothstep(22.0, 3.0, dist);
   float face = smoothstep(0.1, 0.6, vInfo.w) * (1.0 - vInfo.x);
   return slope * uRipple * mix(1.0, 0.55, face);
 }
@@ -309,8 +311,10 @@ vec3 lightThroughWave(vec3 view, vec3 normal, float foam) {
   float amount = crest * crest * (0.02 + 0.24 * towardsSun);
   amount += thin * (0.03 + 0.26 * towardsSun);
   amount += roof * (0.1 + 0.22 * towardsSun);
-  vec3 tint = vec3(0.07, 0.46, 0.4) * uSunColor + vec3(0.05, 0.3, 0.3) * uSkyLight;
-  return tint * amount * (1.0 - foam);
+  amount += smoothstep(0.12, 0.8, rise) * 0.11 * towardsSun * uWaveGlow;
+  vec3 sunlight = mix(uSunColor, vec3(dot(uSunColor, vec3(0.3333))), 0.6);
+  vec3 tint = vec3(0.05, 0.44, 0.4) * sunlight + vec3(0.05, 0.3, 0.3) * uSkyLight;
+  return tint * amount * (1.0 - foam) * (0.8 + 0.4 * uWaveGlow);
 }
 
 vec3 skyReflection(vec3 view, vec3 normal, float roughness) {
@@ -335,11 +339,14 @@ vec3 sunSparkle(vec3 view, vec3 normal, vec2 uv, float roughness, float dist, fl
   float lobe = min(alpha2 / (PI * base * base), 70.0) * 0.25 / max(nv * 0.6 + 0.4, 0.1);
   float fresnel = 0.02 + 0.98 * pow(1.0 - max(dot(view, halfway), 0.0), 5.0);
   float grain = texture2D(uDetail, uv * 0.9 + uWind * uTime * 0.2).b;
-  float glint = smoothstep(0.9, 1.0, grain) * smoothstep(90.0, 8.0, dist) * pow(nh, 90.0);
+  float farGrain = texture2D(uDetail, uv * 0.16 - uWind * uTime * 0.09).b;
+  float glint = smoothstep(0.88, 1.0, grain) * smoothstep(90.0, 8.0, dist) * pow(nh, 90.0);
+  float farBand = smoothstep(20.0, 80.0, dist) * smoothstep(520.0, 160.0, dist);
+  glint += smoothstep(0.8, 0.96, farGrain) * farBand * pow(nh, 40.0) * 0.5;
   return uSunColor * (lobe * nl * fresnel + glint) * shadow;
 }
 
-vec3 foamColor(vec3 normal, vec3 tangent, vec3 bitangent, vec2 uv, float foam, float shadow) {
+vec3 foamColor(vec3 view, vec3 normal, vec3 tangent, vec3 bitangent, vec2 uv, float foam, float shadow) {
   float drift = uTime * 4.2 * smoothstep(5.0, 9.0, vInfo.z);
   vec2 clump = vec2(vWorld.x, vWorld.z - drift - vWorld.y * 0.9);
   float thickness = smoothstep(0.45, 0.95, foam);
@@ -348,8 +355,10 @@ vec3 foamColor(vec3 normal, vec3 tangent, vec3 bitangent, vec2 uv, float foam, f
   float reliefZ = billow(clump + vec2(0.0, 0.12)) - relief;
   vec3 bumped = normalize(normal - (tangent * reliefX - bitangent * reliefZ) * 3.6 * thickness);
 
-  float wrap = clamp(dot(bumped, uSunDir) * 0.6 + 0.4, 0.0, 1.0);
-  vec3 light = uSkyLight * (0.72 + 0.28 * normal.y) + uSunColor * wrap * 0.34 * mix(0.35, 1.0, shadow);
+  float wrap = clamp(dot(bumped, uSunDir) * 0.75 + 0.25, 0.0, 1.0);
+  vec3 sunlight = mix(vec3(dot(uSunColor, vec3(0.3333))), uSunColor, 0.5);
+  vec3 light = uSkyLight * (0.72 + 0.28 * normal.y) + sunlight * wrap * 0.34 * mix(0.3, 1.0, shadow);
+  light += sunlight * pow(max(dot(uSunDir, -view), 0.0), 5.0) * 0.12 * uWaveGlow * relief;
   float edge = texture2D(uFoamTex, uv * 0.5).r - texture2D(uFoamTex, uv * 0.5 + uSunDir.xz * 0.02).r;
   float crevice = mix(1.0, 0.58 + 0.62 * relief, thickness);
   vec3 tint = mix(vec3(0.72, 0.85, 0.86), vec3(1.0), smoothstep(0.1, 0.75, foam));
@@ -420,7 +429,7 @@ void main() {
     color = mix(water, skyReflection(view, rippled, roughness), fresnel * (1.0 - 0.6 * aeration));
     color += sunSparkle(view, rippled, uv, roughness, dist, shadow) * (1.0 - foam);
     if (foam > 0.004) {
-      color = mix(color, foamColor(normal, tangent, bitangent, breakerUv, foam, shadow), foam * 0.95);
+      color = mix(color, foamColor(view, normal, tangent, bitangent, breakerUv, foam, shadow), foam * 0.95);
     }
     float haze = 1.0 - exp(-pow(dist * uFogDensity, 1.35));
     color = mix(color, skyColor(normalize(vec3(-view.x, 0.02, -view.z)), 5.0), haze);

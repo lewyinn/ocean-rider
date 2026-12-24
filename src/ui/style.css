@@ -1,8 +1,8 @@
 @import '@fontsource-variable/archivo/wdth.css';
 
 :root {
-  --foam: #f4f1ea;
-  --foam-dim: rgb(244 241 234 / 0.72);
+  --foam: #fdf0d8;
+  --foam-dim: rgb(253 240 216 / 0.76);
   --ink: #06141b;
   --lycra: #ffb31a;
   --alert: #ff5b3d;
@@ -291,6 +291,39 @@ button {
   color: var(--foam-dim);
 }
 
+.gear {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem 2.2rem;
+  padding-top: 0.9rem;
+}
+
+.gear button {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.35rem 0;
+  font-weight: 560;
+}
+
+.gear button:hover {
+  color: var(--lycra);
+}
+
+.swatch {
+  display: grid;
+  grid-template-columns: 1.3rem 0.35rem 0.7rem;
+  height: 1.5rem;
+  border-radius: 0.2rem;
+  overflow: hidden;
+  outline: 1px solid rgb(244 241 234 / 0.3);
+}
+
+.gear [aria-checked='true'] .swatch {
+  outline: 2px solid var(--lycra);
+  outline-offset: 3px;
+}
+
 input[type='range'] {
   appearance: none;
   width: 100%;
@@ -453,9 +486,37 @@ input[type='checkbox']:checked::after {
   position: absolute;
 }
 
-.tl {
+.hints {
   top: calc(var(--pad) * 0.7);
   left: var(--pad);
+  max-width: min(46rem, 68vw);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem 1.3rem;
+  font-weight: 560;
+  opacity: 0;
+  transition: opacity 1.2s ease-out;
+}
+
+.hints.on {
+  opacity: 1;
+}
+
+.hints span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+kbd {
+  min-width: 1.75rem;
+  padding: 0.08rem 0.45rem;
+  border-radius: 5px;
+  background: var(--foam);
+  color: var(--ink);
+  font: 700 0.86rem/1.5 'Archivo Variable', system-ui, sans-serif;
+  text-align: center;
+  text-shadow: none;
 }
 
 .tr {
@@ -473,14 +534,18 @@ input[type='checkbox']:checked::after {
 .br {
   bottom: calc(var(--pad) * 0.7);
   right: var(--pad);
-  display: flex;
-  gap: 2.2rem;
-  text-align: right;
+  display: grid;
+  justify-items: end;
 }
 
-.br > div {
-  display: grid;
-  min-width: 4.4rem;
+.facts {
+  display: flex;
+  gap: 1.4rem;
+  margin-bottom: 0.35rem;
+}
+
+.fact {
+  font-weight: 680;
 }
 
 .bc {
@@ -495,10 +560,10 @@ input[type='checkbox']:checked::after {
 }
 
 .big {
-  font-weight: 720;
-  font-stretch: 118%;
-  font-size: clamp(2rem, 3.6vw, 3.4rem);
-  line-height: 1;
+  font-weight: 820;
+  font-stretch: 122%;
+  font-size: clamp(2.6rem, 5vw, 5rem);
+  line-height: 0.9;
   letter-spacing: -0.03em;
 }
 
@@ -681,7 +746,7 @@ input[type='checkbox']:checked::after {
   }
 
   .bc {
-    bottom: 5.5rem;
+    bottom: 7.5rem;
   }
 
   .toast {

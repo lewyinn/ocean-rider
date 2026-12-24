@@ -1,6 +1,6 @@
 import { BufferAttribute, BufferGeometry, CatmullRomCurve3, Color, Vector3 } from 'three';
 
-export interface PalmGeometry {
+interface PalmGeometry {
   trunk: BufferGeometry;
   crown: BufferGeometry;
 }

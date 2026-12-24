@@ -1,17 +1,22 @@
-import { Group, Mesh, Vector3, type IUniform, type Material, type WebGLRenderer } from 'three';
+import { Group, Mesh, Vector3, type Material, type WebGLRenderer } from 'three';
 import type { AssetLoader } from '../core/AssetLoader';
+import { smooth } from '../core/math';
 import { createRandom } from '../core/random';
+import { PALMS } from './beachLayout';
+import { BeachGrass } from './BeachGrass';
+import { BeachSpots, type BeachWeather } from './BeachSpots';
 import { Birds } from './Birds';
-import { createTerrain, type TerrainTextures } from './terrain';
-import { floorHeight, noise, shoreline, smooth } from './terrainShape';
+import { createRocks } from './rocks';
+import { createTerrain, type TerrainTextures, type TerrainWeather } from './terrain';
+import { COAST_REACH, floorHeight, shoreline } from './terrainShape';
 import { Vegetation, type Placement } from './Vegetation';
 
-const PALM_COUNT = 240;
-const TREE_COUNT = 9000;
+const TREE_COUNT = 14000;
+const TREE_SPREAD = 6200;
 const PLACEMENT_ATTEMPTS = 4;
-const PALM_MIN_HEIGHT = 2.9;
 const TREE_MIN_HEIGHT = 5.5;
 const TREE_MAX_HEIGHT = 330;
+const TREE_SUNK_DEPTH = 3.4;
 
 async function loadTerrainTextures(assets: AssetLoader): Promise<TerrainTextures> {
   const [sand, sandNormal, wetSand, wetSandNormal, grass, grassNormal] = await Promise.all([
@@ -26,39 +31,30 @@ async function loadTerrainTextures(assets: AssetLoader): Promise<TerrainTextures
 }
 
 function placePalms(): Placement[] {
-  const random = createRandom(23);
-  const palms: Placement[] = [];
-  for (let i = 0; i < PALM_COUNT * PLACEMENT_ATTEMPTS && palms.length < PALM_COUNT; i++) {
-    const x = (random() - 0.5) * 1150;
-    const z = shoreline(x) + 52 + Math.pow(random(), 1.8) * 130;
-    const y = floorHeight(x, z);
-    const isGrove = noise(x * 0.018, z * 0.018 + 9) > 0.36;
-    if (y > PALM_MIN_HEIGHT && isGrove) {
-      palms.push({
-        position: new Vector3(x, y, z),
-        yaw: Math.PI * 0.5 + (random() - 0.5) * 2.4,
-        scale: 0.82 + random() * 0.42,
-        variation: random(),
-      });
-    }
-  }
-  return palms;
+  return PALMS.map(({ x, y, z, yaw, scale, variation }) => ({
+    position: new Vector3(x, y, z),
+    yaw,
+    scale,
+    variation,
+  }));
 }
 
 function placeTrees(): Placement[] {
   const random = createRandom(41);
   const trees: Placement[] = [];
   for (let i = 0; i < TREE_COUNT * PLACEMENT_ATTEMPTS && trees.length < TREE_COUNT; i++) {
-    const x = (random() - 0.5) * 3000;
-    const inland = 150 + Math.pow(random(), 1.4) * 1150;
+    const x = (random() - 0.5) * TREE_SPREAD;
+    const nearestInland = 150 - 110 * smooth(COAST_REACH + 200, COAST_REACH + 500, Math.abs(x));
+    const inland = nearestInland + Math.pow(random(), 1.4) * 1150;
     const z = shoreline(x) + inland;
     const y = floorHeight(x, z);
     if (y > TREE_MIN_HEIGHT && y < TREE_MAX_HEIGHT) {
       const size = 0.62 + random() ** 2 * 0.8;
+      const scale = size * (1.2 + smooth(150, 700, inland) * 1.8);
       trees.push({
-        position: new Vector3(x, y - 0.8, z),
+        position: new Vector3(x, y - TREE_SUNK_DEPTH * scale, z),
         yaw: 0,
-        scale: size * (1.2 + smooth(150, 700, inland) * 1.8),
+        scale,
         variation: random(),
       });
     }
@@ -68,9 +64,11 @@ function placeTrees(): Placement[] {
 
 export class EnvironmentManager {
   readonly group = new Group();
+  readonly spots = new BeachSpots();
+  readonly grass = new BeachGrass();
   vegetation!: Vegetation;
   private readonly birds = new Birds();
-  private readonly swashTime: IUniform = { value: 0 };
+  private readonly terrainWeather: TerrainWeather = { swashTime: { value: 0 }, rain: { value: 0 } };
   private seabed!: Mesh;
 
   get birdPosition(): Vector3 {
@@ -79,16 +77,20 @@ export class EnvironmentManager {
 
   async build(renderer: WebGLRenderer, assets: AssetLoader): Promise<void> {
     const [textures, bark] = await Promise.all([loadTerrainTextures(assets), assets.pbr('palmbark')]);
-    const { land, seabed } = createTerrain(textures, this.swashTime);
+    const { land, seabed } = createTerrain(textures, this.terrainWeather);
     this.seabed = seabed;
     this.vegetation = new Vegetation(renderer, bark, placePalms(), placeTrees());
-    this.group.add(land, seabed, this.vegetation.group, this.birds.mesh);
+    this.group.add(land, seabed, createRocks(), this.vegetation.group, this.grass.group);
+    this.group.add(this.spots.group, this.birds.mesh);
   }
 
-  update(time: number, cam: Vector3, wind: number, underwater: boolean): void {
+  update(time: number, cam: Vector3, weather: BeachWeather, underwater: boolean): void {
     this.seabed.visible = underwater;
-    this.swashTime.value = time;
-    this.vegetation.update(cam, time, wind);
+    this.terrainWeather.swashTime.value = time;
+    this.terrainWeather.rain.value = weather.rain;
+    this.vegetation.update(cam, time, weather.wind);
+    this.grass.update(cam, time, weather.wind);
+    this.spots.update(cam, time, weather);
     this.birds.update(time);
   }
 

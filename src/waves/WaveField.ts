@@ -1,3 +1,4 @@
+import { clamp, smooth } from '../core/math';
 import { createRandom } from '../core/random';
 import { BACK, FRONT, K_MAX, K_MIN, NK, NS, PROFILE, SEG, kToRow } from './WaveProfile';
 
@@ -9,6 +10,7 @@ type GerstnerComponent = readonly [
   steepness: number,
 ];
 
+export const LINEUP_Z = -330;
 export const NW = 6;
 export const GERSTNER: readonly GerstnerComponent[] = [
   [0.1, 41, 0.11, 0.0, 0.55],
@@ -23,9 +25,13 @@ export const GERSTNER: readonly GerstnerComponent[] = [
 const GRAVITY = 9.81;
 const SPAWN_Z = -760;
 const LINEUP_LIMIT_Z = -120;
+const PEAK_REACH = 40;
+const PEAK_DRIFT_SPEED = 30;
 const SLOPE_STEP = 0.35;
 const HEAVE_TIME_STEP = 0.05;
 const CROSS_WAVE_STEP = 0.6;
+const THINNEST_LIP = 0.05;
+const SHORTEST_EDGE_SQ = 1e-8;
 const PROFILE_CHANNELS = 4;
 const ROW_STRIDE = NS * PROFILE_CHANNELS;
 
@@ -33,13 +39,6 @@ const GERSTNER_WAVENUMBER = GERSTNER.map((g) => (2 * Math.PI) / g[1]);
 const GERSTNER_FREQUENCY = GERSTNER_WAVENUMBER.map((k) => Math.sqrt(GRAVITY * k));
 const GERSTNER_DIR_X = GERSTNER.map((g) => Math.sin(g[0]));
 const GERSTNER_DIR_Z = GERSTNER.map((g) => Math.cos(g[0]));
-
-const clamp = (x: number, min: number, max: number) => (x < min ? min : x > max ? max : x);
-
-const smooth = (from: number, to: number, x: number) => {
-  const t = clamp((x - from) / (to - from), 0, 1);
-  return t * t * (3 - 2 * t);
-};
 
 const bend = (x: number) => 3.2 * Math.sin(x * 0.013) + 1.4 * Math.sin(x * 0.031 + 2);
 
@@ -78,7 +77,7 @@ export class SurfaceSample {
   wave: Wave | null = null;
 }
 
-export interface SeaState {
+interface SeaState {
   waveHeight: number;
   chop: number;
   peel: number;
@@ -93,7 +92,7 @@ export class WaveField {
   pacing = 1;
   pocket = -1;
   focusX = 0;
-  focusZ = -330;
+  focusZ = LINEUP_Z;
 
   private nextId = 1;
   private sinceSet = 0;
@@ -103,6 +102,7 @@ export class WaveField {
   private readonly pointB = new Float64Array(PROFILE_CHANNELS);
   private readonly pointC = new Float64Array(PROFILE_CHANNELS);
   private readonly rest = { x: 0, y: 0, z: 0, influence: 0, foam: 0, column: NS - 1 };
+  private readonly nearest = { distanceSq: Infinity, column: NS - 1 };
   private readonly ambientMotion = { slopeX: 0, slopeZ: 0, heave: 0 };
   private readonly faceTangent = { y: 0, z: 0 };
 
@@ -110,6 +110,10 @@ export class WaveField {
     const dx = x - w.xPeak;
     const distance = Math.sqrt(dx * dx + 9) - 3;
     return clamp((w.peel - distance - Math.max(0, distance - 210) * 0.4) / w.H, K_MIN, K_MAX);
+  }
+
+  static metresAhead(w: Wave, x: number, z: number): number {
+    return z - bend(x) - w.z;
   }
 
   static heightAt(w: Wave, x: number): number {
@@ -121,7 +125,7 @@ export class WaveField {
     this.waves = [];
     this.sinceSet = 0;
     for (let i = 0; i < NW - 1; i++) {
-      const w = this.make();
+      const w = this.make(px);
       w.z = pz - w.c * (lead + i * this.sea.period);
       if (w.z < SPAWN_Z) break;
       this.waves.push(w);
@@ -137,7 +141,7 @@ export class WaveField {
       lastZ = Math.min(lastZ, w.z);
     }
     this.waves = this.waves.filter((w) => w.z < 8);
-    this.spawnIfDue(lastZ);
+    this.spawnIfDue(lastZ, px);
   }
 
   waveAt(x: number, z: number): Wave | null {
@@ -253,7 +257,7 @@ export class WaveField {
     return result;
   }
 
-  private make(): Wave {
+  private make(px: number): Wave {
     const random = this.rng;
     const isSetWave = this.sinceSet++ % 3 === 1;
     const H = this.sea.waveHeight * (isSetWave ? 1.04 + random() * 0.08 : 0.9 + random() * 0.1);
@@ -264,7 +268,7 @@ export class WaveField {
       c,
       vp: c * this.sea.peel * (0.92 + random() * 0.16),
       z: SPAWN_Z,
-      xPeak: (random() - 0.5) * 60,
+      xPeak: px + (random() - 0.5) * 60,
       peel: -70,
       stage: 0,
       age: 0,
@@ -274,15 +278,22 @@ export class WaveField {
     };
   }
 
-  private spawnIfDue(lastZ: number): void {
+  private spawnIfDue(lastZ: number, px: number): void {
     if (this.waves.length >= NW) return;
     const spacing = 5 * Math.sqrt(this.sea.waveHeight) * this.sea.period;
-    if (lastZ === Infinity || lastZ > SPAWN_Z + spacing) this.waves.push(this.make());
+    if (lastZ === Infinity || lastZ > SPAWN_Z + spacing) this.waves.push(this.make(px));
+  }
+
+  private followSurfer(w: Wave, dt: number, px: number): void {
+    const offset = px - w.xPeak;
+    const excess = Math.max(0, Math.abs(offset) - PEAK_REACH);
+    w.xPeak += Math.sign(offset) * Math.min(excess, PEAK_DRIFT_SPEED * dt);
   }
 
   private advanceWave(w: Wave, dt: number, px: number, pz: number): void {
     w.z += w.c * dt;
-    const ahead = (pz - bend(px) - w.z) / w.H;
+    if (!w.locked && w.stage === 0) this.followSurfer(w, dt, px);
+    const ahead = WaveField.metresAhead(w, px, pz) / w.H;
     if (!w.locked && w.z > pz - 130) this.lockPeak(w, px);
     if (w.stage < 2) this.advanceUnbroken(w, dt, px, ahead, pz < LINEUP_LIMIT_Z);
     else this.advanceBreaking(w, dt, px, ahead);
@@ -369,7 +380,8 @@ export class WaveField {
     for (let pass = 0; pass < 2; pass++) {
       this.removeAmbientOffset(x, y, z, w);
       if (!w) return;
-      this.findNearestColumn(w);
+      this.findNearestColumn(w, 0);
+      if (this.isBelowLip(w)) this.findNearestColumn(w, SEG.roof);
       this.profile(w, rest.x, rest.column, point);
       rest.influence = clamp(point[1] / (0.5 * w.H), 0, 1);
       rest.foam = point[2];
@@ -387,48 +399,54 @@ export class WaveField {
     rest.y = y - offset[1] - swash(x, z, this.time) - foamBump;
   }
 
-  private findNearestColumn(w: Wave): void {
-    const rest = this.rest;
-    const targetY = rest.y;
-    const targetZ = rest.z;
+  private isBelowLip(w: Wave): boolean {
+    const { x, y, z, column } = this.rest;
+    if (column <= SEG.crest || column > SEG.tip) return false;
+    const alongLip = (column - SEG.crest) / (SEG.tip - SEG.crest);
+    const outside = this.pointB;
+    const underside = this.pointC;
+    this.profile(w, x, column, outside);
+    this.profile(w, x, SEG.roof - alongLip * (SEG.roof - SEG.tip), underside);
+    const throughZ = underside[0] - outside[0];
+    const throughY = underside[1] - outside[1];
+    const thicknessSq = throughZ * throughZ + throughY * throughY;
+    const depth = (z - outside[0]) * throughZ + (y - outside[1]) * throughY;
+    return thicknessSq > THINNEST_LIP * THINNEST_LIP && depth > thicknessSq;
+  }
+
+  private findNearestColumn(w: Wave, firstColumn: number): void {
+    const { nearest, rest } = this;
     const row = kToRow(WaveField.phase(w, rest.x));
     const row0 = Math.min(Math.floor(row), NK - 2);
     const rowFraction = row - row0;
     const height = WaveField.heightAt(w, rest.x);
     const crestZ = w.z + bend(rest.x);
-    let bestDistance = Infinity;
     let previousZ = 0;
     let previousY = 0;
-    let hasPrevious = false;
-    for (let s = 0; s < NS; s++) {
-      if (s === SEG.tip + 1) {
-        s = SEG.roof;
-        hasPrevious = false;
-      }
-      const a = (row0 * NS + s) * PROFILE_CHANNELS;
-      const b = a + ROW_STRIDE;
-      const currentZ = crestZ + (PROFILE[a] + (PROFILE[b] - PROFILE[a]) * rowFraction) * w.H;
-      const currentY = (PROFILE[a + 1] + (PROFILE[b + 1] - PROFILE[a + 1]) * rowFraction) * height;
-      if (hasPrevious) {
-        const edgeZ = currentZ - previousZ;
-        const edgeY = currentY - previousY;
-        const edgeLengthSq = edgeZ * edgeZ + edgeY * edgeY;
-        if (edgeLengthSq > 1e-8) {
-          const projection = (targetZ - previousZ) * edgeZ + (targetY - previousY) * edgeY;
-          const f = clamp(projection / edgeLengthSq, 0, 1);
-          const dz = targetZ - previousZ - edgeZ * f;
-          const dy = targetY - previousY - edgeY * f;
-          const distance = dz * dz + dy * dy;
-          if (distance < bestDistance) {
-            bestDistance = distance;
-            rest.column = s - 1 + f;
-          }
-        }
-      }
+    nearest.distanceSq = Infinity;
+    for (let s = firstColumn; s < NS; s++) {
+      if (s === SEG.tip + 1) s = SEG.roof;
+      const currentZ = crestZ + profileValue(row0, rowFraction, s, 0) * w.H;
+      const currentY = profileValue(row0, rowFraction, s, 1) * height;
+      const startsSheet = s === firstColumn || s === SEG.roof;
+      if (!startsSheet) this.compareEdge(s - 1, previousZ, previousY, currentZ - previousZ, currentY - previousY);
       previousZ = currentZ;
       previousY = currentY;
-      hasPrevious = true;
     }
+    rest.column = nearest.column;
+  }
+
+  private compareEdge(column: number, startZ: number, startY: number, edgeZ: number, edgeY: number): void {
+    const { nearest, rest } = this;
+    const lengthSq = edgeZ * edgeZ + edgeY * edgeY;
+    if (lengthSq <= SHORTEST_EDGE_SQ) return;
+    const toZ = rest.z - startZ;
+    const toY = rest.y - startY;
+    const share = clamp((toZ * edgeZ + toY * edgeY) / lengthSq, 0, 1);
+    const distanceSq = (toZ - edgeZ * share) ** 2 + (toY - edgeY * share) ** 2;
+    if (distanceSq >= nearest.distanceSq) return;
+    nearest.distanceSq = distanceSq;
+    nearest.column = column + share;
   }
 
   private measureAmbientMotion(z: number): void {
@@ -458,6 +476,19 @@ export class WaveField {
     out.wave = null;
   }
 
+  private measureFaceTangent(w: Wave): void {
+    const { x, column } = this.rest;
+    const before = this.pointB;
+    const after = this.pointC;
+    this.profile(w, x, Math.max(0, column - 1), before);
+    this.profile(w, x, Math.min(NS - 1, column + 1), after);
+    const tangentZ = after[0] - before[0];
+    const tangentY = after[1] - before[1];
+    const length = Math.hypot(tangentZ, tangentY) || 1;
+    this.faceTangent.z = tangentZ / length;
+    this.faceTangent.y = tangentY / length;
+  }
+
   private writeWaveSurface(w: Wave, out: SurfaceSample): void {
     const { x, y, z, column } = this.rest;
     const { slopeX, slopeZ } = this.ambientMotion;
@@ -465,19 +496,11 @@ export class WaveField {
     const point = this.pointA;
     const before = this.pointB;
     const after = this.pointC;
-
+    this.measureFaceTangent(w);
     this.profile(w, x, column, point);
-    this.profile(w, x, Math.max(0, column - 1), before);
-    this.profile(w, x, Math.min(NS - 1, column + 1), after);
-    const tangentZ = after[0] - before[0];
-    const tangentY = after[1] - before[1];
-    const tangentLength = Math.hypot(tangentZ, tangentY) || 1;
-    tangent.z = tangentZ / tangentLength;
-    tangent.y = tangentY / tangentLength;
-
     this.profile(w, x + CROSS_WAVE_STEP, column, before);
     this.profile(w, x - CROSS_WAVE_STEP, column, after);
-    const acrossX = 1.2;
+    const acrossX = 2 * CROSS_WAVE_STEP;
     const acrossY = before[1] - after[1];
     const acrossZ = before[0] - after[0];
 
@@ -540,13 +563,22 @@ export class WaveField {
         return height * segmentHeight(row0, rowFraction, s, profileZ, startZ, endZ);
       }
     }
-    return height;
+    return height * gapHeight(row0, rowFraction, profileZ);
   }
 }
 
 function profileValue(row0: number, rowFraction: number, column: number, channel: number): number {
   const index = (row0 * NS + column) * PROFILE_CHANNELS + channel;
   return PROFILE[index] + (PROFILE[index + ROW_STRIDE] - PROFILE[index]) * rowFraction;
+}
+
+function gapHeight(row0: number, rowFraction: number, z: number): number {
+  const tipZ = profileValue(row0, rowFraction, SEG.tip, 0);
+  const roofZ = profileValue(row0, rowFraction, SEG.roof, 0);
+  const tipY = profileValue(row0, rowFraction, SEG.tip, 1);
+  const roofY = profileValue(row0, rowFraction, SEG.roof, 1);
+  const across = clamp((z - tipZ) / Math.max(roofZ - tipZ, 1e-3), 0, 1);
+  return tipY + (roofY - tipY) * across;
 }
 
 function segmentHeight(

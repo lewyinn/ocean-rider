@@ -1,36 +1,78 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import { Quaternion, Vector3 } from 'three';
-import { SurfaceSample, WaveField } from '../waves/WaveField';
-import { floorHeight } from '../world/terrainShape';
+import { BOARDS, type BoardDesign, type BoardShape, type RideFeel } from '../core/gear';
+import { clamp, wrapAngle } from '../core/math';
+import { LINEUP_Z, SurfaceSample, WaveField } from '../waves/WaveField';
+import { COAST_REACH, floorHeight } from '../world/terrainShape';
 
 export const STEP = 1 / 120;
 
 const GRAVITY = 9.81;
 const WATER_DENSITY = 1025;
-const BOARD = { length: 1.86, width: 0.5, area: 0.62, mass: 3.4 };
+const BOARD = { halfThickness: 0.03, area: 0.62, mass: 3.4 };
+const LOOSE_BOARD_INERTIA = { x: 1.1, y: 1.2, z: 0.12 };
+const RIDDEN_BOARD_INERTIA = { x: 13, y: 9, z: 3.2 };
 const RIDER_MASS = 72;
 const PADDLE = { thrust: 165, topSpeed: 3.6, sprintThrust: 0.6, sprintTopSpeed: 1.4 };
-const RIDE = { topSpeed: 19, airDrag: 0.2, drive: 520, cruise: 1.5, forwardLean: 0.15, drop: 420, carve: 260, pump: 1300 };
+const CRUISE = { thrust: 1.8, topSpeed: 7.4 };
+const DIVE = { calmFlow: 0.9, flatFace: 0.85 };
+const SEA_LIMIT = { x: COAST_REACH + 150, z: -760 };
+const CURRENT = { along: COAST_REACH - 100, seaward: -560, width: 100, acceleration: 9, speed: 3 };
+const RIDE = {
+  topSpeed: 19,
+  airDrag: 0.2,
+  drive: 520,
+  cruise: 1.5,
+  forwardLean: 0.15,
+  drop: 420,
+  carve: 260,
+  pump: 1300,
+};
+const TURN = { radius: 3.3, slowest: 1.6, fastest: 3.8 };
+const PUMP_CONTACT = 12;
+const YAW_GRIP = 220;
+const ESCAPE = { depth: 0.12, gain: 9, fastest: 9 };
+const SWIMMER_RISE = { depth: 0.2, gain: 4, fastest: 2.4 };
+const HELD_UNDER = { depth: 1.8, gain: 4, fastest: 3.2 };
+const CEILING_NORMAL = -0.15;
+const STEEPEST_DECK = 0.45;
+const RIGHTING = 3;
+const WHITEWATER = {
+  start: 5.5,
+  ramp: 2,
+  level: 0.85,
+  lead: 1.55,
+  wall: 0.7,
+  back: -0.4,
+  lowestTop: 0.62,
+  gain: 1.5,
+  response: 5,
+  push: 28,
+};
+const REALIGN = { gain: 6, fastest: 7, smallestAngle: 0.5 };
+const HANDS_OFF_STEER = 0.15;
+const WAVE_PICKUP = { force: 420, speed: 1.15, turnRate: 1.6, widestHeading: 1.8 };
+const AIR_LEVEL = { amount: 0.8, landingDistance: 1.4, gain: 5, stiffness: 6 };
 const AIR_SPIN_STIFFNESS = 150;
-const CARVE_RESPONSE = 0.6;
+const CARVE_RESPONSE = 0.75;
 const AIR_CARRY = { speed: 1.3, gain: 6, acceleration: 30 };
+const LEASH_PLUG_FROM_TAIL = 0.08;
 const LAUNCH_SECONDS = 0.15;
 const LAUNCH_AWAY_FROM_FACE = 0.8;
 const ORIGIN = { x: 0, y: 0, z: 0 };
 const NO_ROTATION = { x: 0, y: 0, z: 0, w: 1 };
 const HULL_SECTIONS = [
-  { z: -0.86, halfWidth: 0.13 },
-  { z: -0.45, halfWidth: 0.22 },
-  { z: 0, halfWidth: 0.25 },
-  { z: 0.45, halfWidth: 0.21 },
-  { z: 0.84, halfWidth: 0.08 },
+  { along: -0.925, across: 0.516 },
+  { along: -0.484, across: 0.873 },
+  { along: 0, across: 0.992 },
+  { along: 0.484, across: 0.833 },
+  { along: 0.903, across: 0.317 },
 ];
-const HULL_POINTS = HULL_SECTIONS.flatMap(({ z, halfWidth }) =>
-  [-1, 0, 1].map((side) => new Vector3(side * halfWidth, rocker(z), z)),
-);
-const POINT_COUNT = HULL_POINTS.length;
+const POINT_COUNT = HULL_SECTIONS.length * 3;
+const NOSE_SECTION = 0.86;
+const TAIL_SECTION = -0.43;
 
-export type RideMode = 'prone' | 'stand' | 'free';
+type RideMode = 'prone' | 'stand' | 'free' | 'carried';
 
 export interface BoardInput {
   steer: number;
@@ -43,6 +85,7 @@ export interface BoardInput {
   sprint: number;
   pump: number;
   spinRate: number;
+  realign: boolean;
 }
 
 export const neutralInput = (): BoardInput => ({
@@ -56,6 +99,7 @@ export const neutralInput = (): BoardInput => ({
   sprint: 0,
   pump: 0,
   spinRate: 0,
+  realign: false,
 });
 
 export interface BoardTelemetry {
@@ -73,15 +117,31 @@ export interface BoardTelemetry {
   lean: number;
 }
 
-export function rocker(z: number): number {
-  const nose = Math.max(0, z / 0.93);
-  const tail = Math.max(0, -z / 0.93);
+const CARRIED_TELEMETRY: Partial<BoardTelemetry> = {
+  speed: 0,
+  slip: 0,
+  wet: 0,
+  airTime: 0,
+  k: -8,
+  rel: 0,
+  foam: 0,
+  impact: 0,
+  yawRate: 0,
+  lean: 0,
+};
+
+export function rocker(z: number, halfLength: number): number {
+  const nose = Math.max(0, z / halfLength);
+  const tail = Math.max(0, -z / halfLength);
   return 0.125 * nose * nose * nose + 0.045 * tail * tail * tail - 0.03;
 }
 
-const clamp = (x: number, min: number, max: number) => Math.max(min, Math.min(max, x));
-
-const wrapAngle = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
+function createHullPoints({ halfLength, halfWidth }: BoardShape): Vector3[] {
+  return HULL_SECTIONS.flatMap(({ along, across }) => {
+    const z = along * halfLength;
+    return [-1, 0, 1].map((side) => new Vector3(side * across * halfWidth, rocker(z, halfLength), z));
+  });
+}
 
 function resist(force: Vector3, axisX: number, axisY: number, axisZ: number, speed: number, damping: number): void {
   force.x -= axisX * speed * damping;
@@ -112,15 +172,21 @@ export class BoardPhysics {
     lean: 0,
   };
   assist = 0.6;
+  feel: RideFeel = BOARDS.allround.feel;
 
+  private shape: BoardShape = BOARDS.allround.shape;
+  private hullPoints = createHullPoints(this.shape);
   private readonly world: RAPIER.World;
   private readonly board: RAPIER.RigidBody;
+  private readonly boardCollider: RAPIER.Collider;
   private readonly body: RAPIER.RigidBody;
   private leash: RAPIER.ImpulseJoint | null = null;
   private mode: RideMode = 'prone';
   private heading = 0;
   private launchTimeLeft = 0;
+  private secondsUnder = 0;
   private carveRate = 0;
+  private diveAmount = 0;
 
   private readonly surface = new SurfaceSample();
   private readonly hull = { wet: 0, slip: 0, impact: 0, noseDepth: 0, k: 0, rel: 0, foam: 0 };
@@ -146,6 +212,7 @@ export class BoardPhysics {
     this.world = new RAPIER.World({ x: 0, y: -GRAVITY, z: 0 });
     this.world.timestep = STEP;
     this.board = this.createBoard();
+    this.boardCollider = this.createBoardCollider();
     this.body = this.createRiderBody();
     this.createSeabed();
     this.setMode('prone');
@@ -153,6 +220,15 @@ export class BoardPhysics {
 
   get isLaunching(): boolean {
     return this.launchTimeLeft > 0;
+  }
+
+  get isHeldUnder(): boolean {
+    return this.secondsUnder > 0;
+  }
+
+  angleOffTravel(): number {
+    this.scratch.set(0, 0, 1).applyQuaternion(this.rotation);
+    return wrapAngle(Math.atan2(this.scratch.x, this.scratch.z) - Math.atan2(this.velocity.x, this.velocity.z));
   }
 
   setMode(mode: RideMode): void {
@@ -163,18 +239,36 @@ export class BoardPhysics {
     this.mode = mode;
     this.carveRate = 0;
     const free = mode === 'free';
-    const inertia = free ? { x: 1.1, y: 1.2, z: 0.12 } : { x: 13, y: 9, z: 3.2 };
-    this.board.setAdditionalMassProperties(this.totalMass(), ORIGIN, inertia, NO_ROTATION, true);
+    this.board.setAdditionalMassProperties(this.totalMass(), ORIGIN, this.inertia(), NO_ROTATION, true);
     this.board.setLinearDamping(free ? 0.6 : 0);
     this.board.setAngularDamping(free ? 2.5 : 0.4);
     this.body.setEnabled(free);
     if (free) {
-      const rope = RAPIER.JointData.rope(2.1, { x: 0, y: 0.05, z: -0.85 }, { x: 0, y: -0.7, z: 0 });
+      const plug = { x: 0, y: 0.05, z: LEASH_PLUG_FROM_TAIL - this.shape.halfLength };
+      const rope = RAPIER.JointData.rope(2.1, plug, { x: 0, y: -0.7, z: 0 });
       this.leash = this.world.createImpulseJoint(rope, this.board, this.body, true);
     }
   }
 
-  eject(impulse: Vector3): void {
+  useBoard({ feel, shape }: BoardDesign): void {
+    this.feel = feel;
+    this.shape = shape;
+    this.hullPoints = createHullPoints(shape);
+    this.boardCollider.setHalfExtents({ x: shape.halfWidth, y: BOARD.halfThickness, z: shape.halfLength });
+    this.board.setAdditionalMassProperties(this.totalMass(), ORIGIN, this.inertia(), NO_ROTATION, true);
+  }
+
+  carry(position: Vector3, rotation: Quaternion): void {
+    this.board.setTranslation(position, true);
+    this.board.setRotation(rotation, true);
+    this.board.setLinvel(ORIGIN, true);
+    this.board.setAngvel(ORIGIN, true);
+    Object.assign(this.tel, CARRIED_TELEMETRY);
+    this.sync();
+  }
+
+  eject(impulse: Vector3, secondsUnder: number): void {
+    this.secondsUnder = secondsUnder;
     this.scratch.set(0, 1, 0).applyQuaternion(this.rotation);
     const bodyPosition = this.position.clone().addScaledVector(this.scratch, 0.95);
     this.setMode('free');
@@ -201,13 +295,18 @@ export class BoardPhysics {
   }
 
   pop(strength: number): void {
-    const impulse = this.totalMass() * strength * Math.min(1, 0.4 + this.tel.wet * 2);
+    const impulse = this.totalMass() * strength * Math.min(1, 0.7 + this.tel.wet * 2);
     const awayFromFace = impulse * LAUNCH_AWAY_FROM_FACE;
     this.launchTimeLeft = LAUNCH_SECONDS;
     this.board.applyImpulse({ x: this.normal.x * awayFromFace, y: impulse, z: this.normal.z * awayFromFace }, true);
   }
 
+  waterNear(point: Vector3): Readonly<SurfaceSample> {
+    return this.waves.sample(point.x, point.y, point.z, this.surface);
+  }
+
   step(input: BoardInput, h = STEP): void {
+    if (this.mode === 'carried') return;
     this.sync();
     this.updateAxes();
     this.force.set(0, 0, 0);
@@ -215,12 +314,13 @@ export class BoardPhysics {
     this.applyHydrodynamics(input);
     const speed = this.velocity.length();
     if (this.mode !== 'free') this.applyRider(input, speed);
+    this.applyCoastalCurrent();
 
     this.board.resetForces(false);
     this.board.resetTorques(false);
     this.board.addForce(this.force, true);
     this.board.addTorque(this.torque, true);
-    if (this.mode === 'free') this.stepSwimmer();
+    if (this.mode === 'free') this.stepSwimmer(h);
     this.world.timestep = h;
     this.world.step();
     this.sync();
@@ -231,6 +331,10 @@ export class BoardPhysics {
 
   swimmerRotation(q: Quaternion): Quaternion {
     return q.copy(this.body.rotation() as Quaternion);
+  }
+
+  swimmerDepth(): number {
+    return -this.waves.sample(this.swimmer.x, this.swimmer.y, this.swimmer.z, this.surface).dist;
   }
 
   swim(dir: Vector3): void {
@@ -248,10 +352,13 @@ export class BoardPhysics {
   }
 
   private createBoard(): RAPIER.RigidBody {
-    const board = this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setCanSleep(false).setCcdEnabled(true));
-    const shape = RAPIER.ColliderDesc.cuboid(BOARD.width / 2, 0.03, BOARD.length / 2);
-    this.world.createCollider(shape.setDensity(0).setFriction(0.4), board);
-    return board;
+    return this.world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setCanSleep(false).setCcdEnabled(true));
+  }
+
+  private createBoardCollider(): RAPIER.Collider {
+    const { halfLength, halfWidth } = this.shape;
+    const description = RAPIER.ColliderDesc.cuboid(halfWidth, BOARD.halfThickness, halfLength);
+    return this.world.createCollider(description.setDensity(0).setFriction(0.4), this.board);
   }
 
   private createRiderBody(): RAPIER.RigidBody {
@@ -263,13 +370,14 @@ export class BoardPhysics {
   }
 
   private createSeabed(): void {
-    const columns = 40;
+    const columns = 110;
     const rows = 48;
+    const width = 2 * SEA_LIMIT.x + 200;
     const vertices = new Float32Array(columns * rows * 3);
     const indices: number[] = [];
     for (let j = 0; j < rows; j++) {
       for (let i = 0; i < columns; i++) {
-        const x = -780 + (i / (columns - 1)) * 1560;
+        const x = (i / (columns - 1) - 0.5) * width;
         const z = -470 + (j / (rows - 1)) * 520;
         const vertex = j * columns + i;
         vertices.set([x, floorHeight(x, z), z], vertex * 3);
@@ -284,6 +392,12 @@ export class BoardPhysics {
 
   private totalMass(): number {
     return this.mode === 'free' ? BOARD.mass : BOARD.mass + RIDER_MASS;
+  }
+
+  private inertia(): { x: number; y: number; z: number } {
+    const { x, y, z } = this.mode === 'free' ? LOOSE_BOARD_INERTIA : RIDDEN_BOARD_INERTIA;
+    const lengthening = (this.shape.halfLength / BOARDS.allround.shape.halfLength) ** 2;
+    return { x: x * lengthening, y: y * lengthening, z };
   }
 
   private sync(): void {
@@ -311,7 +425,8 @@ export class BoardPhysics {
     hull.rel = 0;
     hull.foam = 0;
     averageNormal.set(0, 0, 0);
-    for (let i = 0; i < POINT_COUNT; i++) this.applyHullPoint(HULL_POINTS[i], input, mass, maxDamping);
+    this.diveAmount = this.mode === 'prone' ? this.headingOut() * input.paddle : 0;
+    for (let i = 0; i < POINT_COUNT; i++) this.applyHullPoint(this.hullPoints[i], input, mass, maxDamping);
     hull.wet /= POINT_COUNT;
     hull.slip /= Math.max(1, hull.wet * POINT_COUNT);
     hull.k /= POINT_COUNT;
@@ -326,14 +441,16 @@ export class BoardPhysics {
     pointOffset.copy(point).applyQuaternion(this.rotation);
     pointPosition.copy(this.position).add(pointOffset);
     this.waves.sample(pointPosition.x, pointPosition.y, pointPosition.z, surface);
-    averageNormal.x += surface.nx;
-    averageNormal.y += surface.ny;
-    averageNormal.z += surface.nz;
+    if (this.diveAmount > 0) this.diveUnderWave(surface);
     hull.k += surface.k;
     hull.rel += surface.rel;
     hull.foam += surface.foam;
+    if (surface.ny < CEILING_NORMAL) return;
+    averageNormal.x += surface.nx;
+    averageNormal.y += surface.ny;
+    averageNormal.z += surface.nz;
     const depth = -surface.dist;
-    if (point.z > 0.8 && point.x === 0) hull.noseDepth = depth;
+    if (point.z > NOSE_SECTION * this.shape.halfLength && point.x === 0) hull.noseDepth = depth;
     if (depth <= -0.01) return;
 
     const wetness = Math.min(1, (depth + 0.01) / 0.05);
@@ -342,11 +459,25 @@ export class BoardPhysics {
     flow.set(pointVelocity.x - surface.vx, pointVelocity.y - surface.vy, pointVelocity.z - surface.vz);
     const flowSpeed = flow.length();
     this.setBuoyancy(depth, mass);
-    this.addSlamming(wetness, maxDamping);
+    this.addSlamming(wetness, maxDamping, this.escapeSpeed(depth));
     this.addPlaningLift(flowSpeed, wetness, maxDamping);
     this.addSideResistance(point, input, flowSpeed, wetness, maxDamping);
     this.addForwardDrag(input, wetness);
     this.accumulatePointForce();
+  }
+
+  private diveUnderWave(surface: SurfaceSample): void {
+    if (!surface.wave) return;
+    const calm = 1 - DIVE.calmFlow * this.diveAmount;
+    surface.vx *= calm;
+    surface.vy *= calm;
+    surface.vz *= calm;
+    surface.nx *= 1 - DIVE.flatFace * this.diveAmount;
+    surface.nz *= 1 - DIVE.flatFace * this.diveAmount;
+    const length = Math.hypot(surface.nx, surface.ny, surface.nz) || 1;
+    surface.nx /= length;
+    surface.ny = Math.abs(surface.ny) / length;
+    surface.nz /= length;
   }
 
   private setBuoyancy(depth: number, mass: number): void {
@@ -361,14 +492,20 @@ export class BoardPhysics {
     );
   }
 
-  private addSlamming(wetness: number, maxDamping: number): void {
+  private escapeSpeed(depth: number): number {
+    if (this.mode === 'free' || this.diveAmount > 0) return 0;
+    return clamp((depth - ESCAPE.depth) * ESCAPE.gain, 0, ESCAPE.fastest);
+  }
+
+  private addSlamming(wetness: number, maxDamping: number, escapeSpeed: number): void {
     const { surface, hull, flow } = this;
     const normalSpeed = flow.x * surface.nx + flow.y * surface.ny + flow.z * surface.nz;
     if (normalSpeed < 0) hull.impact = Math.max(hull.impact, -normalSpeed);
     else if (this.isLaunching) return;
-    const pressure = 0.5 * WATER_DENSITY * (BOARD.area / POINT_COUNT) * (2.2 + Math.abs(normalSpeed)) * 1.5;
+    const excessSpeed = normalSpeed - escapeSpeed;
+    const pressure = 0.5 * WATER_DENSITY * (BOARD.area / POINT_COUNT) * (2.2 + Math.abs(excessSpeed)) * 1.5;
     const damping = Math.min(maxDamping, pressure) * wetness;
-    resist(this.pointForce, surface.nx, surface.ny, surface.nz, normalSpeed, damping);
+    resist(this.pointForce, surface.nx, surface.ny, surface.nz, excessSpeed, damping);
   }
 
   private addPlaningLift(flowSpeed: number, wetness: number, maxDamping: number): void {
@@ -391,7 +528,7 @@ export class BoardPhysics {
     const free = this.mode === 'free';
     const sideSpeed = this.flow.dot(side) - this.carveRate * point.z;
     this.hull.slip += Math.abs(sideSpeed) * wetness;
-    const finGrip = point.z < -0.4 ? 1.9 * (1 - 0.8 * input.release) : 0.75;
+    const finGrip = point.z < TAIL_SECTION * this.shape.halfLength ? 1.9 * (1 - 0.8 * input.release) : 0.75;
     const railGrip = free ? 3 : 14 + 26 * flowSpeed;
     const damping = Math.min(maxDamping, railGrip * finGrip * (free ? 0.4 : 1)) * wetness;
     resist(this.pointForce, side.x, side.y, side.z, sideSpeed, damping);
@@ -425,7 +562,25 @@ export class BoardPhysics {
     else this.applyStanding(input, speed);
     this.applyRiderBalance(input, this.assistedSteer(input.steer, speed), speed, forwardSpeed);
     if (input.spinRate !== 0) this.applyAirSpin(input.spinRate);
-    if (this.mode === 'stand' && this.tel.airTime > 0) this.carryWithWave();
+    if (this.mode !== 'stand') return;
+    if (this.tel.airTime > 0) this.carryWithWave();
+    else this.pushAheadOfWhitewater();
+  }
+
+  private whitewaterShare(): number {
+    return clamp((this.surface.k - WHITEWATER.start) / WHITEWATER.ramp, 0, 1);
+  }
+
+  private pushAheadOfWhitewater(): void {
+    const { wave } = this.surface;
+    const share = this.whitewaterShare();
+    if (!wave || share <= 0) return;
+    const metresAhead = WaveField.metresAhead(wave, this.position.x, this.position.z);
+    const metresShort = WHITEWATER.lead * wave.H - metresAhead;
+    const isOnTop = metresAhead < WHITEWATER.wall * wave.H && this.surface.rel > WHITEWATER.lowestTop;
+    if (metresShort < 0 || metresAhead < WHITEWATER.back * wave.H || isOnTop) return;
+    const speedShortfall = wave.c + metresShort * WHITEWATER.gain - this.velocity.z;
+    this.force.z += share * this.totalMass() * clamp(speedShortfall * WHITEWATER.response, 0, WHITEWATER.push);
   }
 
   private carryWithWave(): void {
@@ -437,8 +592,18 @@ export class BoardPhysics {
 
   private applyStanding(input: BoardInput, speed: number): void {
     this.force.addScaledVector(this.velocity, -RIDE.airDrag * speed * (1 - 0.35 * input.crouch));
-    const thrust = this.waveDrive(input, speed) + this.speedBoost(input, speed);
-    this.force.addScaledVector(this.fwd, thrust * Math.min(1, this.hull.wet * 2));
+    const { wet } = this.hull;
+    const glide = (this.waveDrive(input, speed) + this.speedBoost(input, speed)) * Math.min(1, wet * 2);
+    const push = this.pumpDrive(input, speed) * Math.min(1, wet * PUMP_CONTACT);
+    this.force.addScaledVector(this.fwd, glide + push);
+  }
+
+  private pumpDrive(input: BoardInput, speed: number): number {
+    return RIDE.pump * input.pump * Math.max(0, 1 - speed / this.topSpeed());
+  }
+
+  private topSpeed(): number {
+    return RIDE.topSpeed * this.feel.speed;
   }
 
   private waveDrive(input: BoardInput, speed: number): number {
@@ -446,16 +611,16 @@ export class BoardPhysics {
     if (!wave || k > 9) return 0;
     const cruiseSpeed = wave.c * (RIDE.cruise + RIDE.forwardLean * input.trim);
     const headroom = Math.max(0, 1 - speed / cruiseSpeed);
-    const metresAhead = this.position.z - wave.z;
+    const metresAhead = WaveField.metresAhead(wave, this.position.x, this.position.z);
     const isOutrunning = this.fwd.z > 0.3 ? clamp(metresAhead / (2.5 * wave.H) - 1, 0, 1) : 0;
     return RIDE.drive * headroom * (1 - input.brake) * (1 - isOutrunning);
   }
 
   private speedBoost(input: BoardInput, speed: number): number {
-    const headroom = Math.max(0, 1 - speed / RIDE.topSpeed);
+    const headroom = Math.max(0, 1 - speed / this.topSpeed());
     const descent = clamp(-this.velocity.y / 5, 0, 1);
     const drop = RIDE.drop * descent * (1 - input.brake);
-    return (drop + RIDE.carve * Math.abs(input.steer) + RIDE.pump * input.pump) * headroom;
+    return (drop + RIDE.carve * Math.abs(input.steer)) * headroom;
   }
 
   private applyAirSpin(spinRate: number): void {
@@ -467,18 +632,40 @@ export class BoardPhysics {
   private applyPaddling(input: BoardInput, forwardSpeed: number): void {
     const { wet } = this.hull;
     if (wet <= 0.2) return;
-    const topSpeed = PADDLE.topSpeed + PADDLE.sprintTopSpeed * input.sprint;
+    const cruise = this.headingOut();
+    const { paddling } = this.feel;
+    const topSpeed = (PADDLE.topSpeed + PADDLE.sprintTopSpeed * input.sprint + CRUISE.topSpeed * cruise) * paddling;
     const reach = Math.max(0, 1 - Math.max(0, forwardSpeed) / topSpeed);
-    const strength = PADDLE.thrust * input.paddle * (1 + PADDLE.sprintThrust * input.sprint);
-    const thrust = strength * reach * Math.min(1, wet * 2);
+    const effort = 1 + PADDLE.sprintThrust * input.sprint + CRUISE.thrust * cruise;
+    const strength = PADDLE.thrust * paddling * input.paddle * effort;
+    const thrust = (strength * reach + this.wavePickup(input, forwardSpeed)) * Math.min(1, wet * 2);
     this.force.addScaledVector(this.fwd, thrust - input.brake * Math.max(0, forwardSpeed) * 30);
+  }
+
+  private headingOut(): number {
+    return clamp((0.35 - this.fwd.z) / 0.45, 0, 1);
+  }
+
+  private wavePickup(input: BoardInput, forwardSpeed: number): number {
+    const { wave, k, rel } = this.surface;
+    if (!wave || k > 6 || this.fwd.z < 0.3) return 0;
+    const lift = clamp((rel - 0.02) / 0.1, 0, 1);
+    const headroom = clamp(1 - forwardSpeed / (wave.c * WAVE_PICKUP.speed), 0, 1);
+    return WAVE_PICKUP.force * this.feel.catching * input.paddle * lift * headroom;
+  }
+
+  private headingTowardsBeach(input: BoardInput): number {
+    const isCatching = !!this.surface.wave && input.paddle > 0.3;
+    if (!isCatching || Math.abs(this.heading) > WAVE_PICKUP.widestHeading) return this.heading;
+    return this.heading * Math.exp(-WAVE_PICKUP.turnRate * STEP);
   }
 
   private assistedSteer(steer: number, speed: number): number {
     const { surface } = this;
-    const canAssist = this.mode !== 'prone' && this.assist > 0 && this.hull.wet > 0.3 && Math.abs(steer) < 0.6;
+    const handsOff = 1 - Math.abs(steer) / HANDS_OFF_STEER;
+    const canAssist = this.mode !== 'prone' && this.assist > 0 && this.hull.wet > 0.3 && handsOff > 0;
     if (!canAssist || !surface.wave || surface.k <= -5 || surface.k >= 9) return clamp(steer, -1, 1);
-    const assisted = steer + this.lineAssist(surface.wave.c, speed) * (1 - Math.abs(steer) / 0.6);
+    const assisted = steer + this.lineAssist(surface.wave.c, speed) * handsOff;
     return clamp(assisted, -1, 1);
   }
 
@@ -502,38 +689,65 @@ export class BoardPhysics {
     const maxLean = prone ? 0.12 : 0.3 + 0.32 * Math.min(1, speed / 7);
     const lean = steer * maxLean * (1 + 0.25 * input.drive);
     const pitch = input.trim * 0.09 + (input.brake > 0 ? -0.08 * input.brake : 0);
-    const target = this.targetUp.copy(this.normal).applyAxisAngle(this.fwd, lean).applyAxisAngle(this.side, pitch);
+    const target = this.levelDeck(air).applyAxisAngle(this.fwd, lean).applyAxisAngle(this.side, pitch);
     const errorX = up.y * target.z - up.z * target.y;
     const errorY = up.z * target.x - up.x * target.z;
     const errorZ = up.x * target.y - up.y * target.x;
-    const gain = (prone ? 5 : 8.5) * grip + 2.6 * air;
+    const gain = (prone ? 5 : 8.5) * grip + AIR_LEVEL.gain * air;
     const yaw = this.targetYawRate(input, steer, grip, forwardSpeed);
     this.carveRate = prone ? 0 : yaw * CARVE_RESPONSE;
-    const stiffness = (11 * grip + 3.5 * air) * (prone ? 22 : 10);
+    const righting = prone ? 1 : 1 + RIGHTING * (1 - up.dot(target));
+    const stiffness = (11 * grip + AIR_LEVEL.stiffness * air) * (prone ? 22 : 10) * righting;
     torque.x += (errorX * gain + up.x * yaw - angular.x) * stiffness;
     torque.y += (errorY * gain + up.y * yaw - angular.y) * stiffness;
     torque.z += (errorZ * gain + up.z * yaw - angular.z) * stiffness;
+    if (!prone) torque.addScaledVector(up, (yaw - angular.dot(up)) * YAW_GRIP * grip);
     this.tel.yawRate = angular.dot(up);
     this.tel.lean = lean;
+  }
+
+  private levelDeck(air: number): Vector3 {
+    const heightShare = clamp(this.surface.dist / AIR_LEVEL.landingDistance, 0, 1);
+    const airLevel = AIR_LEVEL.amount * air * heightShare;
+    const level = this.mode === 'stand' ? Math.max(airLevel, WHITEWATER.level * this.whitewaterShare()) : 0;
+    this.targetUp.copy(this.normal).multiplyScalar(1 - level);
+    this.targetUp.y += level;
+    this.targetUp.y = Math.max(this.targetUp.y, STEEPEST_DECK * Math.hypot(this.targetUp.x, this.targetUp.z));
+    return this.targetUp.normalize();
   }
 
   private targetYawRate(input: BoardInput, steer: number, grip: number, forwardSpeed: number): number {
     const air = 1 - grip;
     if (this.mode !== 'prone') {
-      const tailTightening = 1.4 * Math.max(0, -input.trim);
-      const noseWidening = 1.2 * Math.max(0, input.trim);
-      const radius = 4.4 - tailTightening + noseWidening - 1.7 * input.drive - 0.6 * input.crouch;
-      const carveRate = Math.min(4.2, Math.max(1.0, Math.abs(forwardSpeed) / Math.max(1.8, radius)));
-      return -steer * (carveRate * grip + 3.4 * air);
+      const offTravel = this.angleOffTravel();
+      if (input.realign && Math.abs(offTravel) > REALIGN.smallestAngle) {
+        return clamp(-offTravel * REALIGN.gain, -REALIGN.fastest, REALIGN.fastest);
+      }
+      const tailTightening = Math.max(0, -input.trim);
+      const noseWidening = 0.8 * Math.max(0, input.trim);
+      const radius = TURN.radius - tailTightening + noseWidening - 1.2 * input.drive - 0.4 * input.crouch;
+      const carveRate = clamp(Math.abs(forwardSpeed) / Math.max(1.6, radius), TURN.slowest, TURN.fastest);
+      return -steer * (carveRate * this.feel.turning * grip + 3.4 * air);
     }
     const currentHeading = Math.atan2(this.fwd.x, this.fwd.z);
-    if (Math.abs(steer) <= 0.04) return 4.5 * wrapAngle(this.heading - currentHeading);
+    if (Math.abs(steer) <= 0.04) {
+      this.heading = this.headingTowardsBeach(input);
+      return 4.5 * wrapAngle(this.heading - currentHeading);
+    }
     this.heading = currentHeading;
-    return -steer * ((0.95 + 0.12 * Math.abs(forwardSpeed)) * grip);
+    return -steer * ((1.5 + 0.12 * Math.abs(forwardSpeed)) * grip);
   }
 
-  private stepSwimmer(): void {
+  private swimmerRiseSpeed(depth: number): number {
+    if (!this.isHeldUnder) {
+      return clamp((depth - SWIMMER_RISE.depth) * SWIMMER_RISE.gain, 0, SWIMMER_RISE.fastest);
+    }
+    return clamp((depth - HELD_UNDER.depth) * HELD_UNDER.gain, -HELD_UNDER.fastest, HELD_UNDER.fastest);
+  }
+
+  private stepSwimmer(h: number): void {
     const { body, surface } = this;
+    this.secondsUnder = Math.max(0, this.secondsUnder - h);
     const position = body.translation();
     const velocity = body.linvel();
     const time = this.waves.time;
@@ -541,10 +755,11 @@ export class BoardPhysics {
     const submerged = clamp((-surface.dist + 0.35) / 0.6, 0, 1);
     const turbulence = surface.foam * Math.max(0, surface.k) * 0.35;
     const drag = 190 * submerged;
-    const buoyancy = RIDER_MASS * GRAVITY * 1.13 * submerged;
+    const buoyancy = RIDER_MASS * GRAVITY * (this.isHeldUnder ? 1 : 1.13) * submerged;
+    const riseSpeed = this.swimmerRiseSpeed(-surface.dist);
     const force = {
       x: -(velocity.x - surface.vx + Math.sin(time * 7.1) * turbulence) * drag,
-      y: buoyancy - (velocity.y - surface.vy * 0.6 + Math.sin(time * 5.3 + 1) * turbulence) * drag,
+      y: buoyancy - (velocity.y - riseSpeed - surface.vy * 0.6 + Math.sin(time * 5.3 + 1) * turbulence) * drag,
       z: -(velocity.z - surface.vz * 0.8 + Math.cos(time * 6.2) * turbulence) * drag,
     };
     const torque = {
@@ -562,9 +777,19 @@ export class BoardPhysics {
 
   private keepInBounds(): void {
     const { x, y, z } = this.position;
-    const isInside = Number.isFinite(x + y + z) && y > -40 && Math.abs(x) < 740 && z > -700 && z < 30;
+    const isInside = Number.isFinite(x + y + z) && y > -40 && Math.abs(x) < SEA_LIMIT.x && z > SEA_LIMIT.z && z < 30;
     if (isInside) return;
-    this.place(clamp(x || 0, -700, 700), clamp(z || -330, -600, -12), 0);
+    this.place(clamp(x || 0, -COAST_REACH, COAST_REACH), clamp(z || LINEUP_Z, CURRENT.seaward, -12), 0);
+  }
+
+  private applyCoastalCurrent(): void {
+    const { x, z } = this.position;
+    const alongPush = clamp((Math.abs(x) - CURRENT.along) / CURRENT.width, 0, 1);
+    const shorePush = clamp((CURRENT.seaward - z) / CURRENT.width, 0, 1);
+    const strength = this.totalMass() * CURRENT.acceleration;
+    const movesOut = this.velocity.x * Math.sign(x) > -CURRENT.speed;
+    if (movesOut) this.force.x -= Math.sign(x) * alongPush * strength;
+    if (this.velocity.z < CURRENT.speed) this.force.z += shorePush * strength;
   }
 
   private updateTelemetry(speed: number, h: number): void {
@@ -574,7 +799,7 @@ export class BoardPhysics {
     tel.wet = hull.wet;
     tel.airTime = hull.wet > 0.02 ? 0 : tel.airTime + h;
     tel.noseDepth = hull.noseDepth;
-    tel.align = this.up.dot(this.normal);
+    tel.align = this.up.dot(this.targetUp);
     tel.k = hull.k;
     tel.rel = hull.rel;
     tel.foam = hull.foam;

@@ -22,7 +22,8 @@ const GRAVITY = 9.8;
 const RAIN_DROPS = 5000;
 const SPRITE_SIZE = 256;
 
-const PARTICLE_STRIDE = 13;
+const PARTICLE_STRIDE = 14;
+const APPEARANCE_SIZE = 4;
 const POSITION_X = 0;
 const POSITION_Y = 1;
 const POSITION_Z = 2;
@@ -36,15 +37,16 @@ const END_SIZE = 9;
 const ALPHA = 10;
 const FALL_ACCELERATION = 11;
 const DRAG = 12;
+const MIST = 13;
 
 const SPRAY_VERTEX_SHADER = `
   attribute vec4 aPos;
-  attribute vec3 aMix;
+  attribute vec4 aMix;
   varying vec2 vUv;
   varying float vAlpha;
   varying vec3 vColor;
   uniform vec3 uSun;
-  uniform vec3 uSunC;
+  uniform vec3 uFoamLight;
   uniform vec3 uSky;
 
   void main() {
@@ -54,12 +56,13 @@ const SPRAY_VERTEX_SHADER = `
     float s = sin(angle);
     viewPosition.xy += mat2(c, s, -s, c) * position.xy * aPos.w;
     gl_Position = projectionMatrix * viewPosition;
-    float cell = floor(fract(aMix.y * 7.31) * 4.0);
-    vUv = (position.xy + 0.5) * 0.5 + 0.5 * vec2(mod(cell, 2.0), floor(cell / 2.0));
-    vAlpha = aMix.x * smoothstep(0.25, 1.4, -viewPosition.z);
+    vec2 cell = vec2(floor(fract(aMix.y * 7.31) * 2.0), aMix.w);
+    vUv = (position.xy + 0.5 + cell) * 0.5;
+    vAlpha = aMix.x * smoothstep(0.6, mix(1.6, 4.5, aMix.w), -viewPosition.z);
     vec3 viewDirection = normalize(aPos.xyz - cameraPosition);
     float forwardScatter = pow(max(dot(viewDirection, uSun), 0.0), 8.0);
-    vColor = uSky * 0.95 + uSunC * (0.20 + 0.42 * forwardScatter);
+    float glint = mix(0.42, 0.2, aMix.w);
+    vColor = uSky * 0.9 + uFoamLight * (0.07 + glint * forwardScatter);
   }
 `;
 
@@ -130,11 +133,11 @@ export class ParticleSystem {
   private boardForward = new Vector3();
   private boardSide = new Vector3();
 
-  constructor(sunDirection: Vector3, sunColor: Vector3, skyColor: Vector3) {
+  constructor(sunDirection: Vector3, foamLight: Vector3, skyColor: Vector3) {
     this.uniforms = {
       uTex: { value: createSpriteAtlas() },
       uSun: { value: sunDirection },
-      uSunC: { value: sunColor },
+      uFoamLight: { value: foamLight },
       uSky: { value: skyColor },
     };
     this.mesh = this.createSprayMesh();
@@ -153,7 +156,7 @@ export class ParticleSystem {
     this.particles = new Float32Array(capacity * PARTICLE_STRIDE);
     this.placements = new InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
     this.placements.setUsage(DynamicDrawUsage);
-    this.appearances = new InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
+    this.appearances = new InstancedBufferAttribute(new Float32Array(capacity * APPEARANCE_SIZE), APPEARANCE_SIZE);
     this.appearances.setUsage(DynamicDrawUsage);
     this.geometry?.dispose();
     this.geometry = this.createSprayGeometry();
@@ -173,11 +176,12 @@ export class ParticleSystem {
     alpha: number,
     gravity: number,
     drag: number,
+    isMist: boolean,
   ): void {
     const offset = this.nextSlot * PARTICLE_STRIDE;
     this.nextSlot = (this.nextSlot + 1) % this.capacity;
     this.particles.set(
-      [x, y, z, velocityX, velocityY, velocityZ, 0, life, startSize, endSize, alpha, gravity, drag],
+      [x, y, z, velocityX, velocityY, velocityZ, 0, life, startSize, endSize, alpha, gravity, drag, Number(isMist)],
       offset,
     );
   }
@@ -199,11 +203,12 @@ export class ParticleSystem {
         isCloud ? upwardSpeed * 0.6 : upwardSpeed,
         carriedZ + Math.sin(angle) * outwardSpeed,
         randomUpTo(1.1, 0.5),
-        isCloud ? 0.35 : 0.1,
-        isCloud ? 1.5 * strength + 0.4 : 0.32,
-        isCloud ? 0.34 : 0.6,
+        isCloud ? 0.3 : 0.14,
+        isCloud ? 1.1 * strength + 0.4 : 0.5,
+        isCloud ? 0.24 : 0.9,
         GRAVITY,
         isCloud ? 1.8 : 0.4,
+        isCloud,
       );
     }
   }
@@ -331,6 +336,7 @@ export class ParticleSystem {
         randomUpTo(0.2, 0.07),
         3.2,
         1,
+        true,
       );
     }
   }
@@ -359,11 +365,12 @@ export class ParticleSystem {
         randomUpTo(5.2, 1.6) * Math.sqrt(sizeScale),
         wave.c * 0.85 + randomUpTo(2.2),
         randomUpTo(1.2, 0.5),
-        isCloud ? 0.4 * sizeScale : 0.12,
-        isCloud ? 1.9 * sizeScale : 0.4,
-        isCloud ? 0.24 : 0.55,
+        isCloud ? 0.4 * sizeScale : 0.14,
+        isCloud ? 1.9 * sizeScale : 0.5,
+        isCloud ? 0.24 : 0.85,
         GRAVITY,
         isCloud ? 1.4 : 0.3,
+        isCloud,
       );
     }
   }
@@ -391,11 +398,12 @@ export class ParticleSystem {
         randomUpTo(3.2, 0.8) * fade,
         wave.c * randomUpTo(1.15, 0.8),
         randomUpTo(1, 0.45),
-        isCloud ? 0.35 : 0.1,
-        isCloud ? 1.4 : 0.35,
-        (isCloud ? 0.2 : 0.5) * fade,
+        isCloud ? 0.35 : 0.13,
+        isCloud ? 1.4 : 0.42,
+        (isCloud ? 0.2 : 0.8) * fade,
         GRAVITY,
         0.9,
+        isCloud,
       );
     }
   }
@@ -418,7 +426,7 @@ export class ParticleSystem {
 
   private spawnBoardDroplet(board: BoardPhysics, speed: number, turn: number, buriedRailSide: number): void {
     const along = randomUpTo(0.35, -0.9);
-    const isCloud = Math.random() < 0.4;
+    const isCloud = Math.random() < 0.25;
     const sprayRailSide = turn > 0.25 ? -buriedRailSide : randomSide();
     this.emitter
       .copy(board.position)
@@ -434,11 +442,12 @@ export class ParticleSystem {
       board.velocity.y * 0.4 + randomUpTo(1, 0.3) * speed * (0.08 + 0.3 * turn),
       board.velocity.z * 0.45 + this.boardSide.z * sprayRailSide * throwSpeed + randomSigned(0.4),
       randomUpTo(1.3, 0.45),
-      isCloud ? 0.3 : 0.07,
-      isCloud ? 0.6 + (0.5 + 1.8 * turn) * cloudGrowth : 0.24,
-      isCloud ? 0.18 + 0.2 * turn : 0.6,
+      isCloud ? 0.18 : 0.1,
+      isCloud ? 0.35 + (0.2 + 0.5 * turn) * cloudGrowth : 0.34 + 0.2 * turn,
+      isCloud ? 0.07 + 0.07 * turn : 0.85,
       GRAVITY,
       isCloud ? 1.6 : 0.35,
+      isCloud,
     );
   }
 
@@ -480,7 +489,7 @@ export class ParticleSystem {
     const placements = this.placements.array as Float32Array;
     const appearances = this.appearances.array as Float32Array;
     const placement = instance * 4;
-    const appearance = instance * 3;
+    const appearance = instance * APPEARANCE_SIZE;
     const startSize = particles[offset + START_SIZE];
     const endSize = particles[offset + END_SIZE];
     const fade = Math.min(1, progress * 9) * (1 - progress) * (1.4 - 0.4 * progress);
@@ -491,6 +500,7 @@ export class ParticleSystem {
     appearances[appearance] = particles[offset + ALPHA] * fade;
     appearances[appearance + 1] = (slot * 0.61803) % 1;
     appearances[appearance + 2] = progress * ((slot % 7) - 3) * 0.25;
+    appearances[appearance + 3] = particles[offset + MIST];
   }
 
   private uploadInstances(count: number): void {
@@ -499,7 +509,7 @@ export class ParticleSystem {
     this.placements.addUpdateRange(0, count * 4);
     this.placements.needsUpdate = true;
     this.appearances.clearUpdateRanges();
-    this.appearances.addUpdateRange(0, count * 3);
+    this.appearances.addUpdateRange(0, count * APPEARANCE_SIZE);
     this.appearances.needsUpdate = true;
   }
 
@@ -549,26 +559,30 @@ function createSpriteAtlas(): CanvasTexture {
   context.fillStyle = '#000';
   context.fillRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
   context.globalCompositeOperation = 'lighter';
-  for (let cell = 0; cell < 4; cell++) {
-    drawDropletCloud(context, 64 + (cell % 2) * 128, 64 + (cell >> 1) * 128);
+  for (const centerX of [64, 192]) {
+    drawMist(context, centerX, 64);
+    drawDroplets(context, centerX, 192);
   }
   return new CanvasTexture(canvas);
 }
 
-function drawDropletCloud(context: CanvasRenderingContext2D, centerX: number, centerY: number): void {
-  for (let i = 0; i < 16; i++) {
+function drawMist(context: CanvasRenderingContext2D, centerX: number, centerY: number): void {
+  for (let i = 0; i < 34; i++) {
     const angle = randomUpTo(6.28);
-    const distance = Math.random() * 22;
+    const distance = Math.random() * 34;
     const x = centerX + Math.cos(angle) * distance;
     const y = centerY + Math.sin(angle) * distance;
-    drawSoftDot(context, x, y, randomUpTo(30, 14), 0.11);
+    drawSoftDot(context, x, y, randomUpTo(24, 7), 0.13);
   }
-  for (let i = 0; i < 90; i++) {
+}
+
+function drawDroplets(context: CanvasRenderingContext2D, centerX: number, centerY: number): void {
+  for (let i = 0; i < 34; i++) {
     const angle = randomUpTo(6.28);
-    const distance = Math.pow(Math.random(), 0.7) * 52;
+    const distance = Math.pow(Math.random(), 0.8) * 56;
     const x = centerX + Math.cos(angle) * distance;
     const y = centerY + Math.sin(angle) * distance;
-    drawSoftDot(context, x, y, randomUpTo(3.6, 0.9), randomUpTo(0.75, 0.15) * (1 - distance / 64));
+    drawSoftDot(context, x, y, 1.8 + Math.pow(Math.random(), 5) * 5, randomUpTo(1, 0.45));
   }
 }
 

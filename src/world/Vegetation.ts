@@ -70,7 +70,7 @@ const BILLBOARD_VERTEX = `vec3 transformed;
   transformed = inverse(mat3(instanceMatrix)) * offset;
 }`;
 
-const BILLBOARD_NORMAL = 'vec3 objectNormal = normalize(vec3(position.x * 0.6, 0.85, 0.0));';
+const BILLBOARD_NORMAL = 'vec3 objectNormal = normalize(vec3(position.x * 0.07, 0.85, 0.0));';
 
 const ATLAS_UV = `#include <uv_vertex>
 {

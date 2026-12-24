@@ -1,5 +1,7 @@
 import { PerspectiveCamera, Quaternion, Vector3 } from 'three';
-import { WaveField, type Wave } from '../waves/WaveField';
+import { approach, clamp, smooth, wrapAngle } from '../core/math';
+import { LINEUP_Z, SurfaceSample, WaveField, type Wave } from '../waves/WaveField';
+import { distanceToBlocker } from '../world/sightBlockers';
 import { floorHeight } from '../world/terrainShape';
 
 export type CameraMode = 'chase' | 'close' | 'first' | 'side';
@@ -23,6 +25,8 @@ export interface CameraSubject {
   speed: number;
   intensity: number;
   seaward: number;
+  stepBack?: number;
+  looseBoard?: Vector3;
 }
 
 interface CameraShape {
@@ -35,28 +39,44 @@ interface CameraShape {
 const CAMERA_MODES: CameraMode[] = ['chase', 'close', 'first', 'side'];
 
 const SHAPE: Record<Exclude<CameraMode, 'first'>, CameraShape> = {
-  chase: { dist: 12, height: 3, look: 1.8, fov: 60 },
-  close: { dist: 5.5, height: 1.5, look: 1.1, fov: 62 },
-  side: { dist: 16, height: 2.4, look: 1.4, fov: 40 },
+  chase: { dist: 3.3, height: 1.2, look: 1, fov: 56 },
+  close: { dist: 2.4, height: 1.15, look: 1, fov: 58 },
+  side: { dist: 13, height: 1.8, look: 1.2, fov: 40 },
 };
 
 const FIRST_PERSON_FOV = 78;
 const MENU_FOV = 44;
+const MENU_FOLLOW_RATE = 2;
+const MENU_LAST_Z = -150;
+const MENU_EMPTY_SEA = { x: 0, z: -280 };
 const TUBE_ENTER = 0.35;
 const TUBE_EXIT = 0.1;
-const TUBE_FOLLOW_DISTANCES = [2.9, 2.2, 1.6];
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
-function easeFactor(rate: number, dt: number): number {
-  return 1 - Math.exp(-rate * dt);
-}
-
-function wrapAngle(angle: number): number {
-  return Math.atan2(Math.sin(angle), Math.cos(angle));
-}
+const TUBE_FOLLOW_DISTANCES = [3.4, 2.9, 2.2, 1.6];
+const LOOK_RADIANS_PER_PIXEL = 0.0024;
+const LOWEST_PITCH = -0.25;
+const HIGHEST_PITCH = 0.7;
+const LOOK_HOLD_SECONDS = { riding: 4, resting: 8 };
+const RECENTRE_RATE = 0.6;
+const RIDE_START_RECENTRE_RATE = 3;
+const SETTLED_ANGLE = 0.04;
+const SEAWARD_ANGLE = 2.65;
+const LARGEST_BEACH_OFFSET = 0.5;
+const ALONG_THE_WAVE = 1.75;
+const TARGET_CLEARANCE = 1.1;
+const SMALLEST_CLEARANCE = 0.2;
+const SIDE_STEPS = [0, 0.3, 0.6, 0.9, 1.2, 1.45];
+const SIDE_STEP_RATE = { out: 5, back: 1.2 };
+const CHEST_SHARE = 0.8;
+const REACH_RATE = { in: 16, out: 4 };
+const LONGEST_REACH = 50;
+const SIGHT = { start: 0.9, step: 0.4, margin: 0.25, nearest: 1.9 };
+const NEAREST_TO_CHEST = 0.7;
+const LENS_CLEARANCE = 0.4;
+const BOARD_CLEARANCE = 2.6;
+const UNDERWATER_VIEW = { dist: 4.4, height: -0.25 };
+const FOLLOW_RATE = { active: 4.2, resting: 2.6 };
+const TUBE_BLEND_RATE = { enter: 2.2, leave: 6 };
+const ZOOM_LIMITS = [0.6, 2.5] as const;
 
 function travelSide(subject: CameraSubject): number {
   return Math.sign(subject.velocity.x || 1);
@@ -84,9 +104,9 @@ export class CameraController {
   underwater = 0;
   shakeScale = 1;
   sensitivity = 1;
-  private readonly position = new Vector3(0, 3, -340);
+  private readonly position = new Vector3(0, 3, LINEUP_Z - 10);
   private readonly velocity = new Vector3();
-  private readonly look = new Vector3(0, 1, -330);
+  private readonly look = new Vector3(0, 1, LINEUP_Z);
   private readonly lookVelocity = new Vector3();
   private readonly targetPosition = new Vector3();
   private readonly targetLook = new Vector3();
@@ -96,15 +116,22 @@ export class CameraController {
   private yaw = 0;
   private orbitYaw = 0;
   private orbitPitch = 0;
-  private secondsSinceLook = 9;
+  private secondsSinceLook = LOOK_HOLD_SECONDS.resting;
+  private wasRiding = false;
+  private isSettlingBehind = false;
   private zoom = 1;
   private shake = 0;
   private fov = 58;
   private tubeBlend = 0;
   private firstPersonBlend = 0;
   private seawardBlend = 0;
+  private sideStep = 0;
+  private reach = LONGEST_REACH;
+  private readonly chest = new Vector3();
+  private readonly sightPoint = new Vector3();
+  private readonly surface = new SurfaceSample();
   private wasInsideTube = false;
-  private menuAngle = 0;
+  private menuWave: Wave | undefined;
 
   constructor(
     readonly camera: PerspectiveCamera,
@@ -124,25 +151,36 @@ export class CameraController {
     this.yaw = subject.heading;
     this.orbitYaw = 0;
     this.orbitPitch = 0;
+    this.secondsSinceLook = LOOK_HOLD_SECONDS.resting;
+    this.isSettlingBehind = false;
+    this.wasRiding = subject.riding;
     this.seawardBlend = 0;
+    this.sideStep = 0;
+    this.reach = LONGEST_REACH;
     this.tubeBlend = 0;
+    this.computeTargets(subject, 0);
+    this.cutToTargets();
+  }
+
+  private cutToTargets(): void {
     this.velocity.set(0, 0, 0);
     this.lookVelocity.set(0, 0, 0);
-    this.computeTargets(subject, 0);
     this.position.copy(this.targetPosition);
     this.look.copy(this.targetLook);
   }
 
   update(dt: number, time: number, subject: CameraSubject, look: [number, number], wheel: number): void {
+    this.settleBehindWhenRideStarts(subject);
     this.applyLookInput(look);
-    this.recentreOrbitWhenIdle(subject, dt);
-    this.zoom = clamp(this.zoom + wheel * 0.0006, 0.6, 1.8);
+    this.recentreOrbit(subject, dt);
+    this.zoom = clamp(this.zoom + wheel * 0.0008, ...ZOOM_LIMITS);
     this.updateBlends(subject, dt);
     this.computeTargets(subject, dt);
-    this.keepClearOfWaterAndTerrain(subject, this.targetPosition);
+    this.keepClearOfWaterAndTerrain(subject, this.targetPosition, TARGET_CLEARANCE);
     this.cutWhenEnteringTube();
     this.moveTowardsTargets(subject, dt);
-    this.camera.position.copy(this.position);
+    this.placeInFrontOfWater(subject, dt);
+    if (subject.looseBoard) this.keepClearOfBoard(subject, subject.looseBoard);
     this.camera.lookAt(this.look);
     if (this.firstPersonBlend > 0.001) this.blendFirstPersonView(subject);
     this.applyShakeAndRoll(subject, dt, time);
@@ -150,46 +188,69 @@ export class CameraController {
     this.updateUnderwater(subject, dt);
   }
 
-  updateMenu(dt: number, time: number, focus: Vector3): void {
-    this.menuAngle += dt * 0.012;
-    this.computeMenuTargets(focus);
-    criticallyDampedSpring(this.position, this.velocity, this.targetPosition, 0.35, dt);
-    criticallyDampedSpring(this.look, this.lookVelocity, this.targetLook, 0.4, dt);
-    this.position.y = Math.max(this.position.y, this.waves.height(this.position.x, this.position.z) + 1);
+  updateMenu(dt: number, time: number): void {
+    const wave = this.nextMenuWave();
+    this.computeMenuTargets(wave, time);
+    if (wave !== this.menuWave) this.cutToTargets();
+    this.menuWave = wave;
+    criticallyDampedSpring(this.position, this.velocity, this.targetPosition, MENU_FOLLOW_RATE, dt);
+    criticallyDampedSpring(this.look, this.lookVelocity, this.targetLook, MENU_FOLLOW_RATE, dt);
     this.camera.position.copy(this.position);
     this.camera.lookAt(this.look);
     this.camera.rotateZ(0.006 * Math.sin(time * 0.5));
-    this.fov += (MENU_FOV - this.fov) * easeFactor(1, dt);
+    this.fov += (MENU_FOV - this.fov) * approach(1, dt);
     this.camera.fov = this.fov;
     this.camera.updateProjectionMatrix();
     this.underwater = 0;
   }
 
-  private get ridesInsideTube(): boolean {
-    return this.mode === 'close';
+  private settleBehindWhenRideStarts(subject: CameraSubject): void {
+    if (subject.riding && !this.wasRiding) this.isSettlingBehind = true;
+    this.wasRiding = subject.riding;
   }
 
   private applyLookInput([lookX, lookY]: [number, number]): void {
     if (!lookX && !lookY) return;
-    const radiansPerPixel = 0.0024 * this.sensitivity;
-    this.orbitYaw -= lookX * radiansPerPixel;
-    this.orbitPitch = clamp(this.orbitPitch + lookY * radiansPerPixel, -0.35, 1.1);
+    const radiansPerPixel = LOOK_RADIANS_PER_PIXEL * this.sensitivity;
+    this.takeOverSeawardView();
+    this.orbitYaw = wrapAngle(this.orbitYaw - lookX * radiansPerPixel);
+    this.orbitPitch = clamp(this.orbitPitch + lookY * radiansPerPixel, LOWEST_PITCH, HIGHEST_PITCH);
     this.secondsSinceLook = 0;
+    this.isSettlingBehind = false;
   }
 
-  private recentreOrbitWhenIdle(subject: CameraSubject, dt: number): void {
+  private takeOverSeawardView(): void {
+    this.orbitYaw += this.seawardBlend * SEAWARD_ANGLE;
+    this.seawardBlend = 0;
+  }
+
+  private recentreOrbit(subject: CameraSubject, dt: number): void {
     this.secondsSinceLook += dt;
-    if (this.secondsSinceLook <= (subject.riding ? 1.4 : 6)) return;
-    const remaining = Math.exp(-1.6 * dt);
-    this.orbitYaw = wrapAngle(this.orbitYaw) * remaining;
+    if (!this.isSettlingBehind && this.isPlayerAiming(subject)) return;
+    const rate = this.isSettlingBehind ? RIDE_START_RECENTRE_RATE : RECENTRE_RATE;
+    const remaining = Math.exp(-rate * dt);
+    this.orbitYaw *= remaining;
     this.orbitPitch *= remaining;
+    if (Math.abs(this.orbitYaw) < SETTLED_ANGLE) this.isSettlingBehind = false;
+  }
+
+  private isPlayerAiming(subject: CameraSubject): boolean {
+    return this.secondsSinceLook < (subject.riding ? LOOK_HOLD_SECONDS.riding : LOOK_HOLD_SECONDS.resting);
   }
 
   private updateBlends(subject: CameraSubject, dt: number): void {
-    const tubeTarget = subject.inBarrel && this.mode !== 'side' ? 1 : 0;
+    const isInTube = subject.inBarrel || this.isLipClosingBehind(subject);
+    const tubeTarget = isInTube && this.mode !== 'side' ? 1 : 0;
     const firstPersonTarget = this.mode === 'first' && !subject.underwater ? 1 : 0;
-    this.tubeBlend += (tubeTarget - this.tubeBlend) * easeFactor(3.2, dt);
-    this.firstPersonBlend += (firstPersonTarget - this.firstPersonBlend) * easeFactor(5, dt);
+    const tubeRate = tubeTarget ? TUBE_BLEND_RATE.enter : TUBE_BLEND_RATE.leave;
+    this.tubeBlend += (tubeTarget - this.tubeBlend) * approach(tubeRate, dt);
+    this.firstPersonBlend += (firstPersonTarget - this.firstPersonBlend) * approach(5, dt);
+  }
+
+  private isLipClosingBehind(subject: CameraSubject): boolean {
+    if (!subject.riding) return false;
+    const { x, y, z } = subject.head;
+    return this.waves.lipQuery(x - travelSide(subject) * TUBE_FOLLOW_DISTANCES[0], y, z).covered;
   }
 
   private computeTargets(subject: CameraSubject, dt: number): void {
@@ -197,17 +258,19 @@ export class CameraController {
     const shape = SHAPE[shapeMode];
     const wave = this.waves.waveAt(subject.position.x, subject.position.z);
     this.turnTowardsTravel(subject, wave, dt);
-    const seawardRate = subject.seaward ? 1.1 : 2.6;
-    this.seawardBlend += (subject.seaward - this.seawardBlend) * easeFactor(seawardRate, dt);
-    this.placeBehindSubject(subject, shape);
-    if (this.tubeBlend > 0.02 && wave) this.pullTowardsTube(subject, wave);
+    const seaward = this.isPlayerAiming(subject) ? 0 : subject.seaward;
+    this.seawardBlend += (seaward - this.seawardBlend) * approach(seaward ? 1.1 : 2.6, dt);
+    this.updateSideStep(subject, shape, dt);
+    this.placeBehindSubject(subject, shape, this.sideStep);
+    if (this.tubeBlend > 0.02 && wave) this.pullOntoTubeAxis(subject, wave);
     this.scratch.set(subject.velocity.x * 0.11, shape.look, subject.velocity.z * 0.05);
     this.targetLook.copy(subject.position).add(this.scratch);
   }
 
   private turnTowardsTravel(subject: CameraSubject, wave: Wave | null, dt: number): void {
+    if (subject.looseBoard) return;
     const yawError = wrapAngle(this.travelDirection(subject, wave) - this.yaw);
-    this.yaw += yawError * easeFactor(this.yawFollowRate(subject, wave), dt);
+    this.yaw += yawError * approach(subject.riding ? 3.6 : 1.8, dt);
   }
 
   private travelDirection(subject: CameraSubject, wave: Wave | null): number {
@@ -216,29 +279,90 @@ export class CameraController {
     const hasTravel = horizontalSpeed > 2.5 && subject.riding;
     const travel = hasTravel ? Math.atan2(velocity.x, velocity.z) : subject.heading;
     if (!subject.riding || !wave) return travel;
-    return this.swingToBeachSide(subject, wave, travel);
+    return travel + this.beachSideOffset(travel);
   }
 
-  private swingToBeachSide(subject: CameraSubject, wave: Wave, travel: number): number {
-    const phase = WaveField.phase(wave, subject.position.x);
-    const trimAmount = Math.abs(Math.sin(travel));
-    const swing = clamp(Math.max((trimAmount - 0.3) / 0.45, (phase + 2.6) / 1.4), 0, 1);
-    const beachSideAngle = 2.15 + 1.3 * clamp((phase + 2.6) / 2.2, 0, 1);
-    return travelSide(subject) * (Math.abs(travel) * (1 - swing) + beachSideAngle * swing);
+  private beachSideOffset(travel: number): number {
+    const room = clamp(ALONG_THE_WAVE - Math.abs(travel), 0, LARGEST_BEACH_OFFSET);
+    return Math.sign(travel) * room * smooth(0.25, 0.8, Math.abs(Math.sin(travel)));
   }
 
-  private yawFollowRate(subject: CameraSubject, wave: Wave | null): number {
-    if (!subject.riding) return 1.5;
-    return wave && WaveField.phase(wave, subject.position.x) > -1.6 ? 6.5 : 3;
+  private updateSideStep(subject: CameraSubject, shape: CameraShape, dt: number): void {
+    const wanted = this.clearSideStep(subject, shape);
+    const rate = Math.abs(wanted) > Math.abs(this.sideStep) ? SIDE_STEP_RATE.out : SIDE_STEP_RATE.back;
+    this.sideStep += (wanted - this.sideStep) * approach(rate, dt);
   }
 
-  private placeBehindSubject(subject: CameraSubject, shape: CameraShape): void {
-    const yaw = this.viewYaw(subject);
-    let distance = shape.dist * this.zoom * (1 - 0.42 * this.tubeBlend);
-    let height = shape.height * (1 - this.tubeBlend) + 0.75 * this.tubeBlend;
+  private clearSideStep(subject: CameraSubject, shape: CameraShape): number {
+    const isFree = subject.riding && this.tubeBlend < TUBE_ENTER && !this.isPlayerAiming(subject);
+    if (!isFree) return 0;
+    const side = Math.sign(Math.abs(this.sideStep) > SETTLED_ANGLE ? this.sideStep : this.yaw) || 1;
+    for (const angle of SIDE_STEPS) {
+      this.placeBehindSubject(subject, shape, side * angle);
+      this.keepClearOfWaterAndTerrain(subject, this.targetPosition, TARGET_CLEARANCE);
+      if (this.clearDistance(subject, this.targetPosition) === Infinity) return side * angle;
+    }
+    return side * SIDE_STEPS[SIDE_STEPS.length - 1];
+  }
+
+  private locateChest(subject: CameraSubject): Vector3 {
+    return this.chest.lerpVectors(subject.position, subject.head, CHEST_SHARE);
+  }
+
+  private clearDistance(subject: CameraSubject, point: Vector3): number {
+    const chest = this.locateChest(subject);
+    const length = chest.distanceTo(point);
+    for (let distance = SIGHT.start; distance <= length; distance += SIGHT.step) {
+      const sight = this.sightPoint.lerpVectors(chest, point, distance / length);
+      this.waves.sample(sight.x, sight.y, sight.z, this.surface);
+      if (this.surface.dist < SIGHT.margin) return distance - SIGHT.step;
+    }
+    return Infinity;
+  }
+
+  private placeInFrontOfWater(subject: CameraSubject, dt: number): void {
+    const { camera, position } = this;
+    const chest = this.locateChest(subject);
+    const length = chest.distanceTo(position);
+    camera.position.copy(position);
     if (subject.underwater) {
-      distance = 3.4;
-      height = -0.25;
+      this.reach = length;
+      return;
+    }
+    const clear = subject.looseBoard ? Infinity : this.clearDistance(subject, position);
+    const wanted = Math.min(length, Math.max(SIGHT.nearest, clear));
+    const blocked = Math.max(NEAREST_TO_CHEST, distanceToBlocker(chest, position));
+    const rate = wanted < this.reach ? REACH_RATE.in : REACH_RATE.out;
+    this.reach = Math.min(length, blocked, this.reach + (wanted - this.reach) * approach(rate, dt));
+    camera.position.lerpVectors(chest, position, this.reach / length);
+    this.pushLensOutOfWater(camera.position);
+  }
+
+  private keepClearOfBoard(subject: CameraSubject, board: Vector3): void {
+    const lens = this.camera.position;
+    const away = this.scratch.subVectors(lens, board);
+    const distance = away.length();
+    if (distance === 0 || distance >= BOARD_CLEARANCE) return;
+    lens.addScaledVector(away, BOARD_CLEARANCE / distance - 1);
+    if (!subject.underwater) this.pushLensOutOfWater(lens);
+  }
+
+  private pushLensOutOfWater(lens: Vector3): void {
+    const { dist, nx, ny, nz } = this.waves.sample(lens.x, lens.y, lens.z, this.surface);
+    const push = Math.max(0, LENS_CLEARANCE - dist);
+    lens.x += nx * push;
+    lens.y += ny * push;
+    lens.z += nz * push;
+  }
+
+  private placeBehindSubject(subject: CameraSubject, shape: CameraShape, sideStep: number): void {
+    const yaw = this.viewYaw(subject) + sideStep;
+    let distance = shape.dist * (subject.stepBack ?? 1) * this.zoom * (1 - 0.42 * this.tubeBlend);
+    const openHeight = shape.height * (0.6 + 0.4 * this.zoom);
+    let height = openHeight * (1 - this.tubeBlend) + 0.75 * this.tubeBlend;
+    if (subject.underwater) {
+      distance = UNDERWATER_VIEW.dist;
+      height = UNDERWATER_VIEW.height;
     }
     const cosPitch = Math.cos(this.orbitPitch);
     const rise = height + Math.sin(this.orbitPitch) * distance;
@@ -250,22 +374,9 @@ export class CameraController {
   }
 
   private viewYaw(subject: CameraSubject): number {
-    if (this.mode !== 'side') return this.yaw + this.orbitYaw + this.seawardBlend * 2.65;
+    if (this.mode !== 'side') return this.yaw + this.orbitYaw + this.seawardBlend * SEAWARD_ANGLE;
     const shoulderYaw = subject.riding ? travelSide(subject) * 3.79 : this.yaw + 1.2;
     return this.orbitYaw + shoulderYaw;
-  }
-
-  private pullTowardsTube(subject: CameraSubject, wave: Wave): void {
-    if (this.ridesInsideTube) this.pullOntoTubeAxis(subject, wave);
-    else this.pullInFrontOfTubeMouth(subject, wave);
-  }
-
-  private pullInFrontOfTubeMouth(subject: CameraSubject, wave: Wave): void {
-    const { position } = subject;
-    const centre = this.waves.tubeCentre(wave, position.x);
-    const mouthZ = centre ? centre.z : position.z;
-    this.scratch.set(position.x + travelSide(subject) * 7, position.y + 0.5, mouthZ + 0.8);
-    this.targetPosition.lerp(this.scratch, this.tubeBlend);
   }
 
   private pullOntoTubeAxis(subject: CameraSubject, wave: Wave): void {
@@ -280,20 +391,20 @@ export class CameraController {
     }
   }
 
-  private keepClearOfWaterAndTerrain(subject: CameraSubject, point: Vector3): void {
+  private keepClearOfWaterAndTerrain(subject: CameraSubject, point: Vector3, clearance: number): void {
     if (subject.underwater) {
       point.y = Math.min(point.y, this.waves.height(point.x, point.z) - 0.45);
     } else {
       const wave = this.waves.waveAt(point.x, point.z);
       if (wave && this.confineToTube(wave, point)) return;
-      if (wave && subject.riding) this.keepInFrontOfWave(wave, point);
+      if (wave && subject.riding) this.keepInFrontOfWave(wave, point, clearance);
       point.y = Math.max(point.y, this.waves.height(point.x, point.z) + 0.45);
     }
     point.y = Math.max(point.y, floorHeight(point.x, point.z) + 0.6);
   }
 
   private confineToTube(wave: Wave, point: Vector3): boolean {
-    if (!this.ridesInsideTube || this.tubeBlend <= TUBE_ENTER) return false;
+    if (this.tubeBlend <= TUBE_ENTER) return false;
     const centre = this.waves.tubeCentre(wave, point.x);
     if (!centre) return false;
     point.y = centre.y + clamp(point.y - centre.y, -0.35, 0.35);
@@ -301,31 +412,31 @@ export class CameraController {
     return true;
   }
 
-  private keepInFrontOfWave(wave: Wave, point: Vector3): void {
-    if (WaveField.phase(wave, point.x) <= -0.8) return;
-    const front = this.waves.frontZ(wave, point.x, 0.5);
-    if (front !== null && point.z > wave.z - 4 * wave.H) {
-      point.z = Math.max(point.z, front + 1.3);
-    }
+  private keepInFrontOfWave(wave: Wave, point: Vector3, clearance: number): void {
+    const steepness = smooth(-2, -0.4, WaveField.phase(wave, point.x));
+    const alongWave = smooth(0.45, 0.85, Math.abs(Math.sin(this.yaw)));
+    const push = steepness * alongWave;
+    if (push === 0 || point.z < wave.z - 4 * wave.H) return;
+    const front = this.waves.frontZ(wave, point.x, Math.max(0.5, point.y - 0.6));
+    if (front === null) return;
+    point.z += Math.max(0, front + clearance - point.z) * push;
   }
 
   private cutWhenEnteringTube(): void {
-    const entersTube = this.ridesInsideTube && this.tubeBlend > TUBE_ENTER;
-    if (entersTube && !this.wasInsideTube) {
+    if (this.tubeBlend > TUBE_ENTER && !this.wasInsideTube) {
       this.position.copy(this.targetPosition);
       this.velocity.set(0, 0, 0);
     }
-    const threshold = this.wasInsideTube ? TUBE_EXIT : TUBE_ENTER;
-    this.wasInsideTube = this.ridesInsideTube && this.tubeBlend > threshold;
+    this.wasInsideTube = this.tubeBlend > (this.wasInsideTube ? TUBE_EXIT : TUBE_ENTER);
   }
 
   private moveTowardsTargets(subject: CameraSubject, dt: number): void {
     this.position.addScaledVector(subject.velocity, dt * 0.92);
     this.look.addScaledVector(subject.velocity, dt * 0.96);
-    const positionFrequency = subject.riding ? 3.4 : 2.2;
-    criticallyDampedSpring(this.position, this.velocity, this.targetPosition, positionFrequency, dt);
+    const followRate = subject.riding || subject.looseBoard ? FOLLOW_RATE.active : FOLLOW_RATE.resting;
+    criticallyDampedSpring(this.position, this.velocity, this.targetPosition, followRate, dt);
     criticallyDampedSpring(this.look, this.lookVelocity, this.targetLook, 6, dt);
-    this.keepClearOfWaterAndTerrain(subject, this.position);
+    this.keepClearOfWaterAndTerrain(subject, this.position, SMALLEST_CLEARANCE);
   }
 
   private blendFirstPersonView(subject: CameraSubject): void {
@@ -359,9 +470,9 @@ export class CameraController {
 
   private updateFieldOfView(subject: CameraSubject, dt: number): void {
     const baseFov = this.mode === 'first' ? FIRST_PERSON_FOV : SHAPE[this.mode].fov;
-    const speedFov = this.mode === 'side' ? 0 : Math.min(18, Math.max(0, subject.speed - 6) * 1.6);
+    const speedFov = this.mode === 'side' ? 0 : Math.min(14, Math.max(0, subject.speed - 6) * 1.3);
     const targetFov = baseFov + speedFov + this.tubeBlend * 14;
-    this.fov += (targetFov - this.fov) * easeFactor(3, dt);
+    this.fov += (targetFov - this.fov) * approach(3, dt);
     if (Math.abs(this.camera.fov - this.fov) > 0.01) {
       this.camera.fov = this.fov;
       this.camera.updateProjectionMatrix();
@@ -373,30 +484,20 @@ export class CameraController {
     const depth = this.waves.height(position.x, position.z) - position.y;
     const canSubmerge = subject.underwater || this.firstPersonBlend > 0.5;
     const submerged = canSubmerge && depth > 0;
-    this.underwater += ((submerged ? 1 : 0) - this.underwater) * easeFactor(submerged ? 18 : 9, dt);
+    this.underwater += ((submerged ? 1 : 0) - this.underwater) * approach(submerged ? 18 : 9, dt);
   }
 
-  private computeMenuTargets(focus: Vector3): void {
-    const angle = 0.55 + 0.35 * Math.sin(this.menuAngle);
-    const { x, z } = this.menuFocusPoint(focus);
-    const clampedZ = clamp(z, -300, -150);
-    const target = this.targetPosition.set(x + 12 + 8 * Math.cos(angle), 1.9, clampedZ + 19);
-    target.y = Math.max(target.y, this.waves.height(target.x, target.z) + 1.5);
-    this.targetLook.set(x - 5, 1.5, clampedZ + 1);
+  private nextMenuWave(): Wave | undefined {
+    const breaking = this.waves.waves.filter((wave) => wave.stage === 2 && wave.z < MENU_LAST_Z);
+    if (this.menuWave && breaking.includes(this.menuWave)) return this.menuWave;
+    return breaking.sort((a, b) => a.z - b.z)[0];
   }
 
-  private menuFocusPoint(focus: Vector3): { x: number; z: number } {
-    let nearestDistance = Infinity;
-    let x = 20;
-    let z = focus.z - 10;
-    for (const wave of this.waves.waves) {
-      const distance = Math.abs(wave.z + 262);
-      if (distance < nearestDistance && wave.stage === 2) {
-        nearestDistance = distance;
-        x = wave.xPeak + clamp(wave.peel, 0, 90);
-        z = wave.z;
-      }
-    }
-    return { x, z };
+  private computeMenuTargets(wave: Wave | undefined, time: number): void {
+    const { x, z } = wave ? { x: wave.xPeak + wave.peel, z: wave.z } : MENU_EMPTY_SEA;
+    const sway = 2 * Math.sin(time * 0.12);
+    const target = this.targetPosition.set(x - 2 + sway, 1.6, z + 21);
+    target.y = Math.max(target.y, this.waves.height(target.x, target.z) + 1.2);
+    this.targetLook.set(x + 4, 3, z);
   }
 }

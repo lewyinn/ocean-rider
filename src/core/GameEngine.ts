@@ -1,29 +1,60 @@
-import { Matrix4, PCFShadowMap, PerspectiveCamera, Quaternion, Scene, Vector3, WebGLRenderer } from 'three';
+import {
+  Matrix4,
+  PCFShadowMap,
+  PerspectiveCamera,
+  Quaternion,
+  Scene,
+  Vector3,
+  WebGLRenderer,
+  type Object3D,
+} from 'three';
+import { clone } from 'three/addons/utils/SkeletonUtils.js';
 import { AudioManager } from '../audio/AudioManager';
 import { CameraController, type CameraSubject } from '../camera/CameraController';
+import { breeze } from '../character/clothMaterial';
+import { FrameBlend } from '../character/FrameBlend';
 import { Surfboard } from '../character/Surfboard';
 import { SurferAnimator } from '../character/SurferAnimator';
+import { prepareSurfer } from '../character/surferMaterials';
 import { SurferRig } from '../character/SurferRig';
+import { Footprints } from '../effects/Footprints';
 import { ParticleSystem } from '../effects/ParticleSystem';
-import { Wake } from '../effects/Wake';
+import { Wake, type WakeHull } from '../effects/Wake';
 import { OceanRenderer } from '../ocean/OceanRenderer';
+import { People } from '../people/People';
 import { BoardPhysics, STEP } from '../physics/BoardPhysics';
-import { noIntent, PlayerController, type Intent, type PlayerEvents, type SplashKind } from '../player/PlayerController';
+import type { Footfall } from '../player/BeachWalk';
+import { TRIP_SECONDS } from '../player/BoatTrip';
+import {
+  noIntent,
+  PlayerController,
+  type Intent,
+  type PlayerEvents,
+  type PlayerState,
+  type SplashKind,
+} from '../player/PlayerController';
 import { PostProcessing } from '../rendering/PostProcessing';
 import { ManeuverDetector } from '../scoring/ManeuverDetector';
 import { ScoreManager, type GameMode } from '../scoring/ScoreManager';
 import { UIManager } from '../ui/UIManager';
-import { WaveField } from '../waves/WaveField';
+import { LINEUP_Z, WaveField } from '../waves/WaveField';
+import type { GroundPoint } from '../world/beachLayout';
 import { EnvironmentManager } from '../world/EnvironmentManager';
+import { COAST_REACH } from '../world/terrainShape';
 import { WeatherSystem } from '../world/WeatherSystem';
 import { AssetLoader } from './AssetLoader';
 import { GameStateManager } from './GameStateManager';
+import { BOARDS, shirtDesign, SHORTS, type BoardDesign } from './gear';
 import { InputManager } from './InputManager';
 import { loadSettings, QUALITY, type Settings } from './Settings';
 
-const LINEUP_Z = -330;
+type BoardPlace = 'water' | 'arm' | 'sand' | 'boat';
+
 const SECONDS_TO_FIRST_WAVE = 4.2;
-const SECONDS_IN_WATER_AFTER_FALL = 1;
+const SECONDS_TO_SETTLE_IN = 9;
+const LINEUP_REACH = COAST_REACH - 200;
+const FAR_INSIDE_LINEUP = 110;
+const SECONDS_IN_WATER_AFTER_FALL = 0.4;
 const SECONDS_AFTER_RIDE = 1.4;
 const HEAT_WAVES = 5;
 const TIME_LIMIT = 180;
@@ -33,11 +64,19 @@ const MENU_WARMUP_SECONDS = 20;
 const MENU_WARMUP_RATE = 30;
 const MIN_RESOLUTION_SCALE = 0.65;
 const HULL_FAR_ABOVE_WATER = 1e4;
+const UNDERWATER_VIEW_DEPTH = 0.6;
+const BOARD_BLEND_SECONDS: Record<BoardPlace, number> = { water: 0.28, arm: 0.6, sand: 0.7, boat: 0.01 };
+const BOW_SPRAY = { slowest: 5, perSecond: 9, strength: 0.16, bow: 2.3 };
+const SPLASHING_DEPTH = 0.03;
+const SLOWEST_PRINT = 0.3;
+const STEP_BACK: Partial<Record<PlayerState, number>> = { BOATING: 1.8, WIPEOUT: 2.1, SWIMMING: 1.6 };
+const FOAM_SUN_TINT = 0.5;
+const SHADOW_EXTENT = { sea: 11, beach: 26 };
 
 const START_MESSAGE: Record<GameMode, string> = {
   time: 'Three minutes. Go',
   session: 'Five waves. Best two count',
-  free: 'Enjoy the water',
+  free: 'The whole coast is yours',
 };
 
 function readGpuName(): string {
@@ -68,22 +107,33 @@ export class GameEngine {
   ocean!: OceanRenderer;
 
   private readonly post: PostProcessing;
+  private readonly boatMesh = this.env.spots.createBoat();
   private readonly boardMesh = new Surfboard();
+  private readonly hullMaskScale = new Matrix4();
+  private readonly boardBlend = new FrameBlend();
+  private boardPlace: BoardPlace = 'water';
+  private readonly boardPosition = new Vector3();
+  private readonly boardRotation = new Quaternion();
   private readonly detector = new ManeuverDetector((maneuver) => {
     const points = this.scores.add(maneuver);
     if (points) this.ui.maneuver(maneuver.name, points, maneuver.detail);
   });
+  private readonly footprints = new Footprints();
+  private readonly waterLevel = (x: number, z: number) => this.waves.height(x, z);
   private particles!: ParticleSystem;
   private wake!: Wake;
+  private localWake!: Wake;
+  private people!: People;
   private rig!: SurferRig;
   private animator!: SurferAnimator;
 
-  private mode: GameMode = 'session';
+  private mode: GameMode = 'free';
   private timeLeft = TIME_LIMIT;
   private waveCount = 0;
   private runTotal = 0;
   private returnDelay = -1;
   private returnFadeLeft = -1;
+  private afterFade: () => void = () => {};
   private pendingEnd = false;
 
   private clock = 0;
@@ -100,6 +150,7 @@ export class GameEngine {
 
   private readonly headRotation = new Quaternion();
   private readonly sunColor = new Vector3();
+  private readonly foamLight = new Vector3();
   private readonly skyLight = new Vector3();
   private readonly scratch = new Vector3();
 
@@ -117,7 +168,7 @@ export class GameEngine {
     this.input = new InputManager(canvas);
     this.ui = new UIManager(uiRoot, this.settings, this.scores, {
       start: (mode) => this.start(mode),
-      resume: () => this.state.to('playing'),
+      resume: () => this.resume(),
       quit: () => this.quit(),
       restart: () => this.restart(),
       settings: (settings, changed) => this.applySettings(settings, changed),
@@ -129,9 +180,10 @@ export class GameEngine {
   }
 
   async init(): Promise<void> {
-    await this.loadWorld();
+    const surferModel = await this.loadWorld();
     this.board = new BoardPhysics(this.waves);
     this.player = new PlayerController(this.board, this.waves, this.createPlayerEvents());
+    this.inviteLocals(surferModel);
     this.applySettings(this.settings);
     this.waves.reset(0, LINEUP_Z, 3);
     this.player.reset(0, LINEUP_Z);
@@ -160,6 +212,9 @@ export class GameEngine {
     this.audio.dispose();
     this.particles.dispose();
     this.wake.dispose();
+    this.localWake.dispose();
+    this.people.dispose();
+    this.footprints.dispose();
     this.boardMesh.dispose();
     this.rig.dispose();
     this.env.dispose();
@@ -201,7 +256,15 @@ export class GameEngine {
     window.addEventListener('resize', this.resize);
   }
 
-  private async loadWorld(): Promise<void> {
+  private inviteLocals(surferModel: Object3D): void {
+    const { player, scene } = this;
+    this.people = new People(surferModel, player.boat);
+    player.walk.takenSeats = this.people.takenSeats;
+    player.walk.bystanders = this.people.bystanders;
+    scene.add(this.people.group);
+  }
+
+  private async loadWorld(): Promise<Object3D> {
     const { assets, scene } = this;
     this.weather = new WeatherSystem(this.renderer, scene, assets);
     const [, surfer, sand] = await Promise.all([
@@ -213,29 +276,45 @@ export class GameEngine {
     ]);
     this.ui.loadLabel('Paddling out');
     this.ocean = new OceanRenderer(this.waves, this.weather.skyUniforms, sand);
-    this.particles = new ParticleSystem(this.weather.sunDirection, this.sunColor, this.skyLight);
-    this.wake = new Wake({
-      uSunC: { value: this.sunColor },
+    this.particles = new ParticleSystem(this.weather.sunDirection, this.foamLight, this.skyLight);
+    this.createWakes();
+    prepareSurfer(surfer.scene);
+    this.rig = new SurferRig(clone(surfer.scene));
+    this.animator = new SurferAnimator(this.rig);
+    this.fillScene();
+    return surfer.scene;
+  }
+
+  private createWakes(): void {
+    const light = {
+      uFoamLight: { value: this.foamLight },
       uSky: { value: this.skyLight },
       uFoam: this.ocean.uniforms.uFoamTex,
-    });
-    this.rig = new SurferRig(surfer.scene);
-    this.animator = new SurferAnimator(this.rig);
-    scene.add(
+    };
+    this.wake = new Wake(light);
+    this.localWake = new Wake(light);
+  }
+
+  private fillScene(): void {
+    this.scene.add(
       this.ocean.mesh,
       this.env.group,
       this.particles.group,
+      this.footprints.mesh,
       this.wake.mesh,
+      this.localWake.mesh,
       this.rig.group,
       this.boardMesh.group,
       this.boardMesh.leashMesh,
+      this.boatMesh,
     );
   }
 
   private createPlayerEvents(): PlayerEvents {
     return {
-      state: (_from, to) => {
-        if (to === 'SWIMMING') this.ui.toast('Back to the line-up', 1500);
+      state: (from, to) => {
+        if (from === 'WALKING' || to === 'WALKING') this.updateShadowArea();
+        if (to === 'SWIMMING' && this.mode !== 'free') this.ui.toast('Back to the line-up', 1500);
       },
       hint: (text) => this.ui.toast(text),
       wipeout: (reason, energy) => this.handleWipeout(reason, energy),
@@ -246,7 +325,21 @@ export class GameEngine {
       rideEnd: (completed) => this.endRide(completed),
       landing: (landing) => this.detector.landing(landing),
       splash: (strength, kind) => this.handleSplash(strength, kind),
+      footstep: (footfall) => this.handleFootstep(footfall),
+      boarding: (boat) => this.boardBoat(boat),
     };
+  }
+
+  private handleFootstep({ x, z, heading, foot, pace, waterDepth }: Footfall): void {
+    if (waterDepth < SPLASHING_DEPTH) {
+      this.audio.coast.footstep(pace);
+      if (pace > SLOWEST_PRINT) this.footprints.add(x, z, heading, foot);
+      return;
+    }
+    const { position, velocity } = this.player.walk;
+    const strength = Math.min(0.4, 0.05 + pace * 0.06);
+    this.particles.burst(this.scratch.copy(position).setY(0), strength, velocity);
+    this.audio.play('small', strength * 0.8, 1.25);
   }
 
   private handleWipeout(reason: string, energy: number): void {
@@ -290,20 +383,36 @@ export class GameEngine {
   }
 
   private applySettings(settings: Settings, changed?: keyof Settings): void {
-    const quality = QUALITY[settings.quality];
     const qualityChanged = changed === undefined || changed === 'quality';
     if (qualityChanged) this.applyQuality(settings);
-    if (qualityChanged || changed === 'shadows') {
-      this.weather.setShadow(settings.shadows ? quality.shadow : 0, 11);
-    }
+    if (qualityChanged || changed === 'shadows') this.updateShadowArea();
     if (changed === 'adaptive') this.resolutionScale = 1;
     if (changed === 'weather') this.changeWeather(settings);
+    if (changed === undefined || changed === 'board') this.takeBoard(BOARDS[settings.board]);
+    if (changed === undefined || changed === 'shorts' || changed === 'shirt') {
+      this.rig.dress(SHORTS[settings.shorts], shirtDesign(settings.shirt));
+    }
     this.audio.setVolumes(settings);
     this.board.assist = settings.assist;
     this.waves.pacing = 0.4 + settings.assist;
     this.cameraCtl.sensitivity = settings.sensitivity;
     this.cameraCtl.shakeScale = settings.shake;
     this.resize();
+  }
+
+  private takeBoard(design: BoardDesign): void {
+    const { halfLength, halfWidth } = design.shape;
+    const standard = BOARDS.allround.shape;
+    this.boardMesh.reshape(design);
+    this.board.useBoard(design);
+    this.player.walk.carryBoard(halfLength);
+    this.hullMaskScale.makeScale(standard.halfWidth / halfWidth, 1, standard.halfLength / halfLength);
+  }
+
+  private updateShadowArea(): void {
+    const { quality, shadows } = this.settings;
+    const extent = this.player.state === 'WALKING' ? SHADOW_EXTENT.beach : SHADOW_EXTENT.sea;
+    this.weather.setShadow(shadows ? QUALITY[quality].shadow : 0, extent);
   }
 
   private applyQuality(settings: Settings): void {
@@ -313,6 +422,8 @@ export class GameEngine {
     this.post.configure(quality.ssao, quality.bloom, quality.speedBlur);
     this.particles.setCapacity(quality.particles);
     this.env.vegetation.midDistance = quality.foliage;
+    this.env.grass.setPatchCount(quality.grassPatches);
+    this.people.gather(quality.crowd);
     this.resolutionScale = 1;
   }
 
@@ -336,12 +447,18 @@ export class GameEngine {
     this.camera.updateProjectionMatrix();
   };
 
+  private resume(): void {
+    this.input.capturePointer();
+    this.state.to('playing');
+  }
+
   private restart(): void {
     if (this.mode === 'free') this.recordRun();
     this.start(this.mode);
   }
 
   private start(mode: GameMode): void {
+    this.input.capturePointer();
     void this.audio.start();
     this.scores.startSession();
     this.mode = mode;
@@ -352,20 +469,24 @@ export class GameEngine {
     this.returnDelay = -1;
     this.returnFadeLeft = -1;
     this.fadeInFromBlack();
+    this.footprints.clear();
     if (this.state.is('paused')) this.state.to('menu');
     this.showRider(true);
-    this.lineUp();
+    this.lineUp(0);
     this.state.to('playing');
     this.ui.toast(START_MESSAGE[mode]);
+    this.ui.showKeyHints();
   }
 
-  private lineUp(): void {
+  private lineUp(x: number): void {
     this.waves.riding = false;
-    this.waves.reset(0, LINEUP_Z, SECONDS_TO_FIRST_WAVE);
+    this.waves.reset(x, LINEUP_Z, SECONDS_TO_FIRST_WAVE);
     this.player.difficulty = 0.55 + 0.45 * this.weather.preset.difficulty;
-    this.player.reset(0, LINEUP_Z);
+    this.player.reset(x, LINEUP_Z);
     this.particles.clear();
     this.wake.clear();
+    this.localWake.clear();
+    this.people.recast();
     this.cameraCtl.snap(this.cameraSubject());
   }
 
@@ -375,6 +496,7 @@ export class GameEngine {
     this.showRider(false);
     this.waves.riding = false;
     this.wake.clear();
+    this.localWake.clear();
     this.particles.clear();
     this.removeHullFromOcean();
     this.fadeInFromBlack();
@@ -411,7 +533,7 @@ export class GameEngine {
     this.runTotal = this.mode === 'session' ? this.bestTwoRidesTotal() : this.scores.total;
     if (completed) {
       this.ui.toast(`Ride complete, ${ride.score.toLocaleString('en-US')} points`, 3200);
-      this.returnDelay = SECONDS_AFTER_RIDE;
+      if (this.mode !== 'free') this.returnDelay = SECONDS_AFTER_RIDE;
     }
     if (this.mode === 'session' && this.waveCount >= HEAT_WAVES) this.pendingEnd = true;
   }
@@ -422,16 +544,36 @@ export class GameEngine {
   }
 
   private returnToLineUp(): void {
+    this.fadeOutThen(() => this.lineUp(this.nearestLineUpX()));
+  }
+
+  private boardBoat(boat: GroundPoint): void {
+    this.ui.toast('The jukung takes you out to the waves', 2200);
+    this.fadeOutThen(() => this.setSail(boat.x));
+  }
+
+  private setSail(x: number): void {
+    this.waves.reset(x, LINEUP_Z, TRIP_SECONDS + SECONDS_TO_SETTLE_IN);
+    this.player.setSail(x);
+    this.people.recast();
+    this.wake.clear();
+    this.animateRider(0);
+    this.cameraCtl.snap(this.cameraSubject());
+  }
+
+  private fadeOutThen(action: () => void): void {
     if (this.returnFadeLeft >= 0) return;
     this.returnFadeLeft = 0.55;
     this.fadeTarget = 1;
     this.returnDelay = -1;
+    this.afterFade = action;
   }
 
   private advanceSession(dt: number): void {
     if (this.finishWhenTimeIsUp(dt)) return;
-    if (this.finishOrReturnAfterRide(dt)) return;
-    if (this.finishOrReturnAfterSwim()) return;
+    const returnsByItself = this.mode !== 'free';
+    if (returnsByItself && this.finishOrReturnAfterRide(dt)) return;
+    if (returnsByItself && this.finishOrReturnAfterSwim()) return;
     this.advanceReturnFade(dt);
   }
 
@@ -455,9 +597,9 @@ export class GameEngine {
   private finishOrReturnAfterSwim(): boolean {
     const { state, stateTime } = this.player;
     if (state === 'SWIMMING' && stateTime > SECONDS_IN_WATER_AFTER_FALL) return this.finishOrReturnFrom(-Infinity);
-    const backOnBoard = this.player.state === 'PADDLING' && this.player.stateTime > 1.2;
+    const backOnBoard = state === 'PADDLING' && stateTime > 1.2;
     if (!backOnBoard || this.returnDelay >= 0 || this.returnFadeLeft >= 0) return false;
-    return this.finishOrReturnFrom(110);
+    return this.finishOrReturnFrom(FAR_INSIDE_LINEUP);
   }
 
   private finishOrReturnFrom(distanceInsideLineUp: number): boolean {
@@ -476,7 +618,13 @@ export class GameEngine {
     this.returnFadeLeft = -1;
     this.fadeTarget = 0;
     if (this.pendingEnd) this.finish();
-    else this.lineUp();
+    else this.afterFade();
+  }
+
+  private nearestLineUpX(): number {
+    if (this.mode !== 'free') return 0;
+    const { x } = this.isSurferOffBoard() ? this.board.swimmer : this.board.position;
+    return Math.max(-LINEUP_REACH, Math.min(LINEUP_REACH, x));
   }
 
   private isSurferOffBoard(): boolean {
@@ -491,19 +639,29 @@ export class GameEngine {
   private cameraSubject(): CameraSubject {
     const { player, board, rig } = this;
     const offBoard = this.isSurferOffBoard();
+    const walking = player.state === 'WALKING';
     return {
-      position: offBoard ? board.swimmer : board.position,
-      velocity: offBoard ? board.swimmerVelocity : board.velocity,
-      heading: this.boardHeading(),
+      ...this.bodyMotion(),
+      heading: walking ? player.walk.heading : this.boardHeading(),
       head: rig.headWorld,
       headRot: rig.headRotation(this.headRotation),
       riding: player.isRiding,
       inBarrel: player.inBarrel,
-      underwater: player.state === 'WIPEOUT',
+      underwater: offBoard && board.swimmerDepth() > UNDERWATER_VIEW_DEPTH,
       speed: offBoard ? 0 : board.tel.speed,
       intensity: this.rideIntensity(),
       seaward: this.isWaitingForWave() ? 1 : 0,
+      stepBack: STEP_BACK[player.state],
+      looseBoard: offBoard ? board.position : undefined,
     };
+  }
+
+  private bodyMotion(): { position: Vector3; velocity: Vector3 } {
+    const { board, player } = this;
+    if (player.state === 'WALKING') return player.walk;
+    if (player.state === 'BOATING') return { position: player.boat.passenger, velocity: player.boat.velocity };
+    if (this.isSurferOffBoard()) return { position: board.swimmer, velocity: board.swimmerVelocity };
+    return board;
   }
 
   private rideIntensity(): number {
@@ -553,7 +711,7 @@ export class GameEngine {
     this.clock += dt;
     if (inMenu) this.simulateMenu(dt);
     else if (dt > 0) this.simulate(dt, playing);
-    if (inMenu) this.cameraCtl.updateMenu(dt, this.clock, this.board.position);
+    if (inMenu) this.cameraCtl.updateMenu(dt, this.clock);
     else this.animateRider(dt);
     this.updateEffects(dt, inMenu);
     this.updateAudio(dt, inMenu);
@@ -619,25 +777,98 @@ export class GameEngine {
 
   private animateRider(dt: number): void {
     const { board, boardMesh, rig } = this;
+    breeze.value.set(this.clock, Math.min(1, 0.15 + this.travelSpeed() / 14 + this.weather.wind / 40));
     this.animator.update(dt, this.clock, this.player, board, board.position, board.rotation, board.swimmer);
-    boardMesh.group.position.copy(board.position);
-    boardMesh.group.quaternion.copy(board.rotation);
+    this.placeBoardMesh(dt);
     rig.group.updateMatrixWorld(true);
     boardMesh.group.updateMatrixWorld(true);
     boardMesh.updateLeash(rig.ankleWorld, this.clock);
-    (this.ocean.uniforms.uBoardInv.value as Matrix4).copy(boardMesh.group.matrixWorld).invert();
+    const hullMask = this.ocean.uniforms.uBoardInv.value as Matrix4;
+    hullMask.copy(boardMesh.group.matrixWorld).invert().premultiply(this.hullMaskScale);
     this.cameraCtl.update(dt, this.clock, this.cameraSubject(), this.input.consumeLook(), this.input.wheel);
     this.input.wheel = 0;
   }
 
+  private placeBoardMesh(dt: number): void {
+    const { boardBlend, boardMesh, boardPosition, boardRotation } = this;
+    const place = this.findBoardPlace();
+    if (place !== this.boardPlace) boardBlend.start(boardMesh.group, BOARD_BLEND_SECONDS[place]);
+    this.boardPlace = place;
+    this.locateBoard(place);
+    boardBlend.apply(boardMesh.group, boardPosition, boardRotation, dt);
+  }
+
+  private findBoardPlace(): BoardPlace {
+    const { state, walk } = this.player;
+    if (state === 'BOATING') return 'boat';
+    if (state !== 'WALKING') return 'water';
+    return walk.seat ? 'sand' : 'arm';
+  }
+
+  private locateBoard(place: BoardPlace): void {
+    const { board, boardPosition, boardRotation, player } = this;
+    if (place === 'arm') {
+      this.rig.placeCarriedBoard(boardPosition, boardRotation, BOARDS[this.settings.board].shape.halfWidth);
+      return;
+    }
+    const spots = {
+      water: [board.position, board.rotation],
+      sand: [player.walk.plantedPosition, player.walk.plantedRotation],
+      boat: [player.boat.stowedBoard, player.boat.stowedRotation],
+    } as const;
+    const [position, rotation] = spots[place];
+    boardPosition.copy(position);
+    boardRotation.copy(rotation);
+  }
+
+  private placeBoat(dt: number, inMenu: boolean): void {
+    const { boat } = this.player;
+    this.boatMesh.visible = boat.isAfloat && !inMenu;
+    if (!this.boatMesh.visible) return;
+    this.boatMesh.position.copy(boat.position);
+    this.boatMesh.quaternion.copy(boat.rotation);
+    if (boat.speed < BOW_SPRAY.slowest || Math.random() > dt * BOW_SPRAY.perSecond) return;
+    const bow = this.scratch.set(0, 0.1, BOW_SPRAY.bow).applyQuaternion(boat.rotation).add(boat.position);
+    this.particles.burst(bow, BOW_SPRAY.strength, boat.velocity);
+  }
+
+  private wakeSource(): WakeHull | null {
+    const { player } = this;
+    if (player.state === 'BOATING') return player.boat;
+    const isOnBoard = !this.isSurferOffBoard() && player.state !== 'WALKING';
+    return isOnBoard ? this.board : null;
+  }
+
   private updateEffects(dt: number, inMenu: boolean): void {
     const { board, camera, cameraCtl, particles, player, waves, weather } = this;
-    this.wake.update(dt, waves, board, !inMenu && !this.isSurferOffBoard());
+    this.placeBoat(dt, inMenu);
+    this.wake.update(dt, waves, inMenu ? null : this.wakeSource());
+    this.people.group.visible = !inMenu;
+    if (!inMenu) this.updatePeople(dt);
     particles.wind = weather.wind;
     particles.rainAmount = cameraCtl.underwater < 0.5 ? weather.rain : 0;
     particles.update(dt, this.clock, camera.position, waves, inMenu ? null : board, player.isRiding);
     this.fade = this.fadeTarget + (this.fade - this.fadeTarget) * Math.exp(-dt * 7);
-    this.env.update(waves.time, camera.position, weather.wind, cameraCtl.underwater > 0.02);
+    this.footprints.update(dt, weather.rain, this.waterLevel);
+    this.env.update(waves.time, camera.position, weather, cameraCtl.underwater > 0.02);
+  }
+
+  private updatePeople(dt: number): void {
+    const { board, camera, people, player, waves, weather } = this;
+    const { position } = this.bodyMotion();
+    camera.updateMatrixWorld();
+    people.update(dt, camera, {
+      time: waves.time,
+      rain: weather.rain,
+      waves,
+      player: position,
+      isPlayerRiding: player.isRiding,
+      obstacles: player.boat.isAfloat ? [board.position, player.boat.position] : [board.position],
+      footstep: ({ x, z, heading, foot, waterDepth }) => {
+        if (waterDepth < SPLASHING_DEPTH) this.footprints.add(x, z, heading, foot);
+      },
+    });
+    this.localWake.update(dt, waves, people.wake);
   }
 
   private updateAudio(dt: number, inMenu: boolean): void {
@@ -645,13 +876,14 @@ export class GameEngine {
     const { tel } = this.board;
     this.audio.update(this.camera, this.waves, {
       dt,
-      speed: tel.speed,
-      wet: tel.wet > 0.05,
+      speed: this.travelSpeed(),
+      wet: tel.wet > 0.05 || player.state === 'BOATING',
       turn: Math.min(1, Math.abs(tel.yawRate) * 0.35),
       riding: player.isRiding,
       inBarrel: player.inBarrel,
       underwater: this.cameraCtl.underwater,
       wind: this.weather.wind,
+      rain: this.weather.rain,
       bird: this.env.birdPosition,
       quiet: inMenu,
     });
@@ -663,18 +895,27 @@ export class GameEngine {
     const focus = this.state.is('menu', 'loading') ? camera.position : this.board.position;
     weather.update(dt, this.clock, focus, camera.getWorldDirection(this.scratch), this.waves, ocean);
     this.sunColor.copy(uniforms.uSunColor.value as Vector3);
+    this.whitenFoamLight();
     this.skyLight.copy(uniforms.uSkyLight.value as Vector3);
     uniforms.uCamUnder.value = this.cameraCtl.underwater > 0.3 ? 1 : 0;
     ocean.update(camera.position, camera.position.x);
     camera.updateMatrixWorld();
     this.post.render(this.scene, camera, {
-      exposure: weather.exposure,
+      look: weather.look,
+      sunDirection: weather.sunDirection,
+      subject: this.rig.headWorld,
       underwater: this.cameraCtl.underwater,
       time: this.clock,
       water: this.underwaterColor(),
       fade: this.fade,
       speedBlur: this.speedBlur(),
     });
+  }
+
+  private whitenFoamLight(): void {
+    const { foamLight, sunColor } = this;
+    const brightness = (sunColor.x + sunColor.y + sunColor.z) / 3;
+    foamLight.setScalar(brightness).lerp(sunColor, FOAM_SUN_TINT);
   }
 
   private speedBlur(): number {
@@ -695,14 +936,14 @@ export class GameEngine {
   }
 
   private updateHud(): void {
-    const { board, player, scores } = this;
+    const { player, scores } = this;
     const riding = player.isRiding;
     const { width, height } = this.renderer.domElement;
     this.ui.frame({
       score: riding ? scores.ride : this.runTotal,
       multiplier: scores.multiplier,
       comboLeft: scores.comboLeft,
-      speed: board.tel.speed,
+      speed: this.travelSpeed(),
       balance: player.balance,
       standing: riding,
       stamina: player.stamina.level,
@@ -718,6 +959,12 @@ export class GameEngine {
     });
   }
 
+  private travelSpeed(): number {
+    const { player } = this;
+    if (player.state === 'BOATING') return player.boat.speed;
+    return player.state === 'WALKING' ? Math.abs(player.walk.speed) : this.board.tel.speed;
+  }
+
   private currentWaveHeight(): number {
     const { x, z } = this.board.position;
     const wave = this.waves.waveAt(x, z);
@@ -731,19 +978,37 @@ export class GameEngine {
     return `${this.waveCount} ${this.waveCount === 1 ? 'wave' : 'waves'}`;
   }
 
+  private sailingPrompt(): string {
+    return this.player.boat.canJumpOff ? 'Space to jump in here' : 'Sailing out to the waves';
+  }
+
   private promptText(): string {
     const { board, player } = this;
+    if (player.state === 'WIPEOUT') return 'Held under by the wave';
     if (player.state === 'SWIMMING') return 'Swimming back to the board';
+    if (player.state === 'WALKING') return this.walkingPrompt();
+    if (player.state === 'BOATING') return this.sailingPrompt();
+    if (player.isInWhitewater) return 'Hold Shift to stay up in the whitewater';
     if (player.state === 'AIRBORNE') return 'A / D to spin, hold Q or E to grab';
     if (player.state === 'RIDING' && player.onLip && !player.inBarrel) return 'Space to launch';
     if (player.state !== 'PADDLING' || this.returnFadeLeft > 0 || this.returnDelay > 0) return '';
     if (player.canStand) return 'Space to stand up';
     const onWave = this.waves.waveAt(board.position.x, board.position.z);
     if (onWave && board.tel.rel > 0.05) return 'Keep paddling, hold Shift to sprint';
+    if (board.position.z > LINEUP_Z + FAR_INSIDE_LINEUP) return 'Paddle back out to sea, or press R for the line-up';
     const incoming = player.incoming();
     if (!incoming) return 'Wait for the next set';
     if (incoming.eta < 5.2) return 'Hold W to paddle';
     return `Wave coming, ${incoming.eta.toFixed(0)} seconds`;
+  }
+
+  private walkingPrompt(): string {
+    const { boat, walk } = this.player;
+    if (walk.seat) return 'Enjoy the view. W to get up';
+    if (walk.nearbySeat()) return 'E to sit down and relax';
+    if (boat.nearbyBoat(walk.position)) return 'E to sail out to the waves';
+    if (walk.waterDepth > 0.2) return 'Run into the sea with Shift, or press Space, to jump on your board';
+    return this.player.stateTime < 8 ? 'W to walk, A / D to turn, Shift to run' : '';
   }
 
   private adaptResolution(elapsed: number): void {

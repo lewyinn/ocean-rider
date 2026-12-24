@@ -1,6 +1,21 @@
-import { Bone, Euler, Group, MathUtils, Matrix4, MeshStandardMaterial, Object3D, Quaternion, SkinnedMesh, Vector3 } from 'three';
+import {
+  Bone,
+  Euler,
+  Group,
+  MathUtils,
+  Matrix4,
+  MeshStandardMaterial,
+  Object3D,
+  Quaternion,
+  SkinnedMesh,
+  Vector3,
+} from 'three';
+import type { ShirtDesign, ShortsDesign } from '../core/gear';
+import { wrapAngle } from '../core/math';
+import type { ShirtMaterial } from './clothMaterial';
 import type { Pose } from './poses';
-import { prepareSurferMesh } from './surferMaterials';
+import { createShirtPrint } from './shirtPrint';
+import { createShortsTexture } from './shortsTexture';
 
 type Side = 'L' | 'R';
 
@@ -43,6 +58,9 @@ const ANKLE_HEIGHT = 0.073;
 const BOARD_PIVOT_HEIGHT = 0.03;
 const FINGER_CURL = [0.75, 0.9, 1.05, 1.2];
 const THUMB_CURL = 0.7;
+const CARRIED_BOARD_HALF_WIDTH = 0.252;
+const CARRIED_BOARD_OFFSET = new Vector3(-0.247, -0.281, 0.13);
+const CARRIED_BOARD_ROTATION = new Quaternion().setFromEuler(new Euler(-0.1, 0, -1.55, 'XYZ'));
 
 function frameFrom(direction: Vector3, side: Vector3, out: Matrix4): Matrix4 {
   const x = direction.clone().normalize();
@@ -57,7 +75,7 @@ function frameFrom(direction: Vector3, side: Vector3, out: Matrix4): Matrix4 {
 function twistAngle(rotation: Quaternion, axis: Vector3): number {
   const along = rotation.x * axis.x + rotation.y * axis.y + rotation.z * axis.z;
   const angle = 2 * Math.atan2(along, rotation.w);
-  return Math.atan2(Math.sin(angle), Math.cos(angle));
+  return wrapAngle(angle);
 }
 
 function limitAngle(rotation: Quaternion, limit: number): Quaternion {
@@ -83,7 +101,7 @@ export class SurferRig {
   private readonly twist = new Quaternion();
   private readonly matrix = new Matrix4();
 
-  constructor(scene: Group) {
+  constructor(scene: Object3D) {
     this.group.add(scene);
     this.collect(scene);
     this.arms = { L: this.createArm('L'), R: this.createArm('R') };
@@ -125,20 +143,48 @@ export class SurferRig {
     return out.copy(this.group.quaternion).multiply(this.rotationOf('head'));
   }
 
+  placeCarriedBoard(position: Vector3, rotation: Quaternion, boardHalfWidth: number): void {
+    rotation.copy(this.group.quaternion).multiply(this.rotationOf('spine01'));
+    this.positionOf('spine01', position).applyMatrix4(this.group.matrixWorld);
+    position.add(CARRIED_BOARD_OFFSET.clone().applyQuaternion(rotation));
+    rotation.multiply(CARRIED_BOARD_ROTATION);
+    position.add(new Vector3(CARRIED_BOARD_HALF_WIDTH - boardHalfWidth, 0, 0).applyQuaternion(rotation));
+  }
+
+  dress(shorts: ShortsDesign, shirt: ShirtDesign | null): void {
+    this.disposeClothPrints();
+    this.shortsMaterial.map = createShortsTexture(shorts);
+    this.shirtMaterial.print.value = shirt && createShirtPrint(shirt);
+    this.meshNamed('Shirt').visible = shirt !== null;
+  }
+
   dispose(): void {
+    this.disposeClothPrints();
     for (const mesh of this.meshes) {
       mesh.geometry.dispose();
       (mesh.material as MeshStandardMaterial).dispose();
     }
   }
 
-  private collect(scene: Group): void {
+  private get shortsMaterial(): MeshStandardMaterial {
+    return this.meshNamed('Boardshorts').material as MeshStandardMaterial;
+  }
+
+  private get shirtMaterial(): ShirtMaterial {
+    return this.meshNamed('Shirt').material as ShirtMaterial;
+  }
+
+  private disposeClothPrints(): void {
+    this.shortsMaterial.map?.dispose();
+    this.shirtMaterial.print.value?.dispose();
+  }
+
+  private collect(scene: Object3D): void {
     scene.traverse((object) => {
       if (object instanceof Bone) {
         this.bones.set(object.name, object);
       }
       if (object instanceof SkinnedMesh) {
-        prepareSurferMesh(object);
         this.meshes.push(object);
       }
     });
@@ -147,6 +193,10 @@ export class SurferRig {
       this.rest.set(name, bone.getWorldPosition(new Vector3()));
       this.rotations.set(name, new Quaternion());
     });
+  }
+
+  private meshNamed(name: string): SkinnedMesh {
+    return this.meshes.find((mesh) => mesh.name === name)!;
   }
 
   private bone(name: string): Bone {

@@ -12,6 +12,12 @@ const KEYS_THAT_SCROLL_OR_TRIGGER_BROWSER = [
   'ArrowRight',
 ];
 
+const LARGEST_LOOK_STEP = 160;
+
+function clampLook(pixels: number): number {
+  return Math.max(-LARGEST_LOOK_STEP, Math.min(LARGEST_LOOK_STEP, pixels));
+}
+
 export class InputManager {
   wheel = 0;
   onEscape: () => void = () => {};
@@ -19,7 +25,6 @@ export class InputManager {
   private enabled = false;
   private lookX = 0;
   private lookY = 0;
-  private dragging = false;
   private readonly heldKeys = new Set<string>();
   private readonly pressedKeys = new Set<string>();
   private readonly listeners = new AbortController();
@@ -52,8 +57,17 @@ export class InputManager {
     this.heldKeys.clear();
     this.pressedKeys.clear();
     this.clearLook();
-    this.dragging = false;
     if (!enabled && this.isPointerLocked()) document.exitPointerLock();
+  }
+
+  capturePointer(): void {
+    if (this.isPointerLocked()) return;
+    try {
+      const request = this.element.requestPointerLock() as unknown as Promise<void> | undefined;
+      request?.catch?.(() => {});
+    } catch {
+      return;
+    }
   }
 
   dispose(): void {
@@ -70,7 +84,6 @@ export class InputManager {
   private bindMouse(): void {
     const options = { signal: this.listeners.signal };
     this.element.addEventListener('mousedown', () => this.handleMouseDown(), options);
-    window.addEventListener('mouseup', () => this.stopDragging(), options);
     window.addEventListener('mousemove', (event) => this.handleMouseMove(event), options);
     window.addEventListener('wheel', (event) => this.handleWheel(event), { ...options, passive: true });
     document.addEventListener('pointerlockchange', () => this.handlePointerLockChange(), options);
@@ -89,25 +102,17 @@ export class InputManager {
 
   private handleBlur(): void {
     this.heldKeys.clear();
-    this.dragging = false;
     if (this.enabled) this.onFocusLost();
   }
 
   private handleMouseDown(): void {
-    if (!this.enabled) return;
-    this.dragging = true;
-    this.requestPointerLockOrKeepDragging();
-  }
-
-  private stopDragging(): void {
-    this.dragging = false;
+    if (this.enabled) this.capturePointer();
   }
 
   private handleMouseMove(event: MouseEvent): void {
     if (!this.enabled) return;
-    if (!this.dragging && !this.isPointerLocked()) return;
-    this.lookX += event.movementX;
-    this.lookY += event.movementY;
+    this.lookX += clampLook(event.movementX);
+    this.lookY += clampLook(event.movementY);
   }
 
   private handleWheel(event: WheelEvent): void {
@@ -116,15 +121,6 @@ export class InputManager {
 
   private handlePointerLockChange(): void {
     if (!this.isPointerLocked() && this.enabled) this.onFocusLost();
-  }
-
-  private requestPointerLockOrKeepDragging(): void {
-    try {
-      const request = this.element.requestPointerLock() as unknown as Promise<void> | undefined;
-      request?.catch?.(() => {});
-    } catch {
-      return;
-    }
   }
 
   private isPointerLocked(): boolean {

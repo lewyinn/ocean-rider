@@ -34,7 +34,7 @@ import { makeDetailTexture, makeFoamTexture } from './oceanTextures';
 const Z_FAR = -7000;
 const Z_NEAR = 34;
 const X_FAR = 7000;
-const FLOOR = { x0: -900, z0: -900, w: 1800, h: 980, nx: 512, nz: 384 };
+const FLOOR = { x0: -3400, z0: -900, w: 6800, h: 980, nx: 1024, nz: 384 };
 const REFERENCE_COLUMNS = 460;
 const REFERENCE_ROWS = 760;
 const FINEST_COLUMN_SPACING = 0.32;
@@ -330,6 +330,7 @@ function createSurfaceUniforms(sand: Texture): Record<string, IUniform> {
     uRipple: { value: 1 },
     uWhitecaps: { value: 0.3 },
     uFogDensity: { value: 0.0003 },
+    uWaveGlow: { value: 1 },
     uWind: { value: new Vector2(0.3, 1) },
     uCamUnder: { value: 0 },
     uBoardInv: { value: new Matrix4().makeTranslation(0, 1e4, 0) },

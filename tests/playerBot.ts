@@ -7,6 +7,7 @@ import { WaveField } from '../src/waves/WaveField';
 interface BotView {
   player: PlayerController;
   board: BoardPhysics;
+  field: WaveField;
   rideTime: number;
 }
 
@@ -27,6 +28,8 @@ export class PlayerBot {
     state: () => {},
     hint: () => {},
     splash: () => {},
+    footstep: () => {},
+    boarding: () => {},
     rideStart: () => {},
     rideEnd: () => {},
     landing: (landing) => this.landings.push(landing),
@@ -56,13 +59,13 @@ export class PlayerBot {
 
 export function rideWave(waveHeight: number, seconds: number, style: RideStyle): RideResult {
   const bot = new PlayerBot(waveHeight);
-  const { board, player, landings, wipeouts } = bot;
+  const { board, field, player, landings, wipeouts } = bot;
   for (let t = 0; t < 20 && !player.isRiding; t += STEP) bot.step(bot.catchWave());
   let distance = 0;
   let rideTime = 0;
   for (; rideTime < seconds && player.isRiding; rideTime += STEP) {
     distance += board.tel.speed * STEP;
-    bot.step(style({ player, board, rideTime }));
+    bot.step(style({ player, board, field, rideTime }));
   }
   return { landings, wipeouts, averageSpeed: distance / rideTime };
 }

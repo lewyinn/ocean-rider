@@ -1,4 +1,5 @@
 import { CAMERA_LABEL, type CameraMode } from '../camera/CameraController';
+import { BOARD_IDS, BOARDS, SHIRT_CHOICES, shirtDesign, SHORTS, SHORTS_IDS } from '../core/gear';
 import { QUALITY, saveSettings, type QualityId, type Settings } from '../core/Settings';
 import type { GameMode, HighScore, RideSummary, ScoreManager } from '../scoring/ScoreManager';
 import { WEATHER, type WeatherId } from '../world/WeatherSystem';
@@ -39,17 +40,18 @@ interface RadioGroupOptions<T extends string> {
   ids: T[];
   selected: T;
   text: (id: T) => string;
+  swatch?: (id: T) => string[];
   onSelect: (id: T) => void;
 }
 
 const MODES: Record<GameMode, { title: string; blurb: string }> = {
-  session: { title: 'Play Game', blurb: 'A five-wave heat. Your best two rides count.' },
-  free: { title: 'Free Surf', blurb: 'No clock, no wave limit. Leave when you want.' },
+  free: { title: 'Free Surf', blurb: 'Roam the coast. No clock, no wave limit.' },
+  session: { title: 'Five-Wave Heat', blurb: 'Five waves. Your best two rides count.' },
   time: { title: 'Time Attack', blurb: 'Three minutes. Every ride adds to the total.' },
 };
 
 const CONTROLS: [string, string][] = [
-  ['W', 'Paddle. Standing: weight forward'],
+  ['W', 'Paddle, faster when you head out to sea. Standing: weight forward'],
   ['S', 'Slow down. Standing: weight back'],
   ['A / D', 'Lean and steer'],
   ['Space', 'Stand up. Off the lip: launch'],
@@ -58,16 +60,29 @@ const CONTROLS: [string, string][] = [
   ['Q', 'Commit to a cutback. In the air: hold for an indy grab'],
   ['E', 'Commit to a snap. In the air: hold for a melon grab'],
   ['A / D in the air', 'Spin. Let go to line up the landing'],
+  ['On the beach', 'W and S walk, A and D turn, Shift runs, E sits down or boards a jukung. Run into the sea to surf'],
   ['C', 'Change camera'],
-  ['R', 'Return to the line-up'],
-  ['Mouse', 'Look around (click to capture)'],
+  ['R', 'Go to the nearest line-up'],
+  ['Mouse', 'Look around. The view drifts back behind you when the mouse rests'],
   ['Wheel', 'Camera distance'],
   ['Esc', 'Pause'],
 ];
 
+const KEY_HINTS: [keys: string[], action: string][] = [
+  [['W'], 'paddle'],
+  [['Space'], 'stand up, launch'],
+  [['A', 'D'], 'turn, spin'],
+  [['Shift'], 'pump'],
+  [['Q', 'E'], 'cutback, snap'],
+  [['Mouse'], 'look'],
+  [['R'], 'line-up'],
+];
+const KEY_HINT_SECONDS = 11;
+const BARE_SKIN = '#b98a68';
+
 const CATCH_A_WAVE_HELP =
   'Catching a wave: wait for the swell to come up behind you, hold W when the prompt appears, ' +
-  'and press Space once the wave is carrying you. ' +
+  'and press Space as the wave lifts you. A little early is fine. ' +
   'Then turn along the face with A or D and stay ahead of the breaking section.';
 
 const MAX_FEED_ITEMS = 2;
@@ -112,7 +127,7 @@ function createSection(title: string, ...children: Node[]): HTMLElement {
 }
 
 function createRadioGroup<T extends string>(options: RadioGroupOptions<T>): HTMLElement {
-  const { className, label, ids, selected, text, onSelect } = options;
+  const { className, label, ids, selected, text, swatch, onSelect } = options;
   const group = createElement('div', { class: className, role: 'radiogroup', 'aria-label': label });
   const select = (event: Event, id: T): void => {
     group.querySelectorAll('button').forEach((button) => {
@@ -126,9 +141,20 @@ function createRadioGroup<T extends string>(options: RadioGroupOptions<T>): HTML
       'aria-checked': selected === id,
       onclick: (event: Event) => select(event, id),
     };
-    group.append(createElement('button', props, text(id)));
+    const button = createElement('button', props, text(id));
+    if (swatch) button.prepend(createSwatch(swatch(id)));
+    group.append(button);
   }
   return group;
+}
+
+function createSwatch(colors: string[]): HTMLElement {
+  const bars = colors.map((color) => {
+    const bar = createElement('i');
+    bar.style.background = color;
+    return bar;
+  });
+  return createElement('span', { class: 'swatch', 'aria-hidden': 'true' }, ...bars);
 }
 
 function createScoreTable(title: string, scores: HighScore[]): HTMLElement {
@@ -143,6 +169,14 @@ function createScoreTable(title: string, scores: HighScore[]): HTMLElement {
     ),
   );
   return createSection(title, createElement('ol', { class: 'scores' }, ...rows));
+}
+
+function createKeyHints(): HTMLElement {
+  const hints = KEY_HINTS.map(([keys, action]) => {
+    const caps = keys.map((key) => createElement('kbd', {}, key));
+    return createElement('span', {}, ...caps, action);
+  });
+  return createElement('div', { class: 'hints' }, ...hints);
 }
 
 function describeRide(ride: RideSummary): string {
@@ -187,6 +221,8 @@ export class UIManager {
   private readonly stamina = createElement('div', { class: 'meter stamina' }, this.staminaBar);
   private readonly hudFields: Record<string, HTMLElement> = {};
   private shownText: Record<string, string> = {};
+  private readonly keyHints = createKeyHints();
+  private keyHintTimer = 0;
   private toastTimer = 0;
   private loaderTimer = 0;
 
@@ -257,6 +293,7 @@ export class UIManager {
         'nav',
         { class: 'list' },
         this.createPauseItem('Resume', this.actions.resume, true),
+        this.createPauseItem('Board & Clothes', () => this.gearScreen(reopenPause)),
         this.createPauseItem('Settings', () => this.settingsScreen(reopenPause)),
         this.createPauseItem('Controls', () => this.controls(reopenPause)),
         this.createPauseItem('Restart', this.actions.restart),
@@ -324,6 +361,12 @@ export class UIManager {
     this.toastTimer = window.setTimeout(() => this.hideToast(), durationMs);
   }
 
+  showKeyHints(): void {
+    this.keyHints.classList.add('on');
+    clearTimeout(this.keyHintTimer);
+    this.keyHintTimer = window.setTimeout(() => this.keyHints.classList.remove('on'), KEY_HINT_SECONDS * 1000);
+  }
+
   camera(mode: CameraMode): void {
     this.toast(CAMERA_LABEL[mode], 1100);
   }
@@ -340,24 +383,14 @@ export class UIManager {
 
   private buildHud(): void {
     this.hud.append(
+      this.keyHints,
+      this.createSpeedPanel(),
       this.createScorePanel(),
       createElement(
         'div',
         { class: 'tr' },
         this.createHudField('status', 'mid'),
         this.createHudField('statusSub', 'small'),
-      ),
-      createElement(
-        'div',
-        { class: 'bl' },
-        this.createHudField('speed', 'big'),
-        createElement('span', { class: 'unit' }, 'km/h'),
-      ),
-      createElement(
-        'div',
-        { class: 'br' },
-        this.createLabelledField('Wave', 'height'),
-        this.createLabelledField('Ride', 'ride'),
       ),
       createElement(
         'div',
@@ -372,13 +405,28 @@ export class UIManager {
     );
   }
 
+  private createSpeedPanel(): HTMLElement {
+    return createElement(
+      'div',
+      { class: 'bl' },
+      createElement(
+        'div',
+        { class: 'facts' },
+        this.createLabelledField('Wave', 'height'),
+        this.createLabelledField('Ride', 'ride'),
+      ),
+      this.createHudField('speed', 'big'),
+      createElement('span', { class: 'unit' }, 'km/h'),
+    );
+  }
+
   private createScorePanel(): HTMLElement {
     const comboTrack = createElement('div', { class: 'thin' }, this.comboBar);
     return createElement(
       'div',
-      { class: 'tl' },
+      { class: 'br' },
+      createElement('div', { class: 'combo' }, comboTrack, this.createHudField('mult', 'mult')),
       this.createHudField('score', 'big'),
-      createElement('div', { class: 'combo' }, this.createHudField('mult', 'mult'), comboTrack),
     );
   }
 
@@ -392,8 +440,8 @@ export class UIManager {
     return createElement(
       'div',
       {},
-      createElement('span', { class: 'small' }, label),
-      this.createHudField(name, 'mid'),
+      createElement('span', { class: 'small' }, `${label} `),
+      this.createHudField(name, 'fact'),
     );
   }
 
@@ -416,6 +464,7 @@ export class UIManager {
       createElement(
         'div',
         { class: 'minor' },
+        createElement('button', { onclick: () => this.gearScreen(reopenMenu) }, 'Board & Clothes'),
         createElement('button', { onclick: () => this.scoresScreen() }, 'High Scores'),
         createElement('button', { onclick: () => this.controls(reopenMenu) }, 'Controls'),
         createElement('button', { onclick: () => this.settingsScreen(reopenMenu) }, 'Settings'),
@@ -473,6 +522,63 @@ export class UIManager {
       createElement('p', { class: 'note wide' }, CATCH_A_WAVE_HELP),
       this.createBackButton(back),
     );
+  }
+
+  private gearScreen(back: () => void): void {
+    this.show(
+      'sheet',
+      createElement('h2', {}, 'Board & Clothes'),
+      this.createBoardSection(),
+      this.createShirtSection(),
+      this.createShortsSection(),
+      this.createBackButton(back),
+    );
+  }
+
+  private createBoardSection(): HTMLElement {
+    const note = createNote(BOARDS[this.settings.board].blurb);
+    const boards = createRadioGroup({
+      className: 'gear',
+      label: 'Board',
+      ids: BOARD_IDS,
+      selected: this.settings.board,
+      text: (id) => BOARDS[id].label,
+      swatch: (id) => [BOARDS[id].paint.band, BOARDS[id].paint.accent, BOARDS[id].paint.base],
+      onSelect: (id) => {
+        note.textContent = BOARDS[id].blurb;
+        this.changeSetting('board', id);
+      },
+    });
+    return createSection('Board', boards, note);
+  }
+
+  private createShirtSection(): HTMLElement {
+    const shirts = createRadioGroup({
+      className: 'gear',
+      label: 'Shirt',
+      ids: SHIRT_CHOICES,
+      selected: this.settings.shirt,
+      text: (id) => shirtDesign(id)?.label ?? 'No shirt',
+      swatch: (id) => {
+        const design = shirtDesign(id);
+        return design ? [design.cloth, design.sun, design.sea] : [BARE_SKIN, BARE_SKIN, BARE_SKIN];
+      },
+      onSelect: (id) => this.changeSetting('shirt', id),
+    });
+    return createSection('Shirt', shirts);
+  }
+
+  private createShortsSection(): HTMLElement {
+    const shorts = createRadioGroup({
+      className: 'gear',
+      label: 'Shorts',
+      ids: SHORTS_IDS,
+      selected: this.settings.shorts,
+      text: (id) => SHORTS[id].label,
+      swatch: (id) => [SHORTS[id].cloth, SHORTS[id].accent, SHORTS[id].stripe],
+      onSelect: (id) => this.changeSetting('shorts', id),
+    });
+    return createSection('Shorts', shorts);
   }
 
   private settingsScreen(back: () => void): void {

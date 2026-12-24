@@ -1,48 +1,80 @@
-import { BufferAttribute, BufferGeometry, DoubleSide, Mesh, ShaderMaterial, Vector3, type IUniform } from 'three';
-import type { BoardPhysics } from '../physics/BoardPhysics';
+import {
+  BufferAttribute,
+  BufferGeometry,
+  DoubleSide,
+  Mesh,
+  ShaderMaterial,
+  Vector3,
+  type IUniform,
+  type Quaternion,
+} from 'three';
 import { WaveField } from '../waves/WaveField';
 
 const SAMPLE_COUNT = 100;
-const FLOATS_PER_SAMPLE = 6;
+const VERTICES_PER_SAMPLE = 2;
+const DATA_SIZE = 4;
 const SAMPLE_INTERVAL = 0.04;
 const SAMPLE_LIFETIME = 4;
+const TOUCHING_WET = 0.002;
+const CONTACT_GAIN = 9;
+const CONTACT_LOSS = 2.6;
+const FOAM_RISE_TIME = 0.14;
 const SPREAD_SPEED = 0.34;
+const WHITEWATER_PHASE = 7;
+const WHITEWATER_FADE = 8;
+const BOARD_WAKE = { beam: 0.15, stern: -0.7 };
 
 const WAKE_VERTEX_SHADER = `
-  attribute vec3 aData;
-  varying vec3 vData;
+  attribute vec4 aData;
+  varying vec4 vData;
+  varying float vNearFade;
 
   void main() {
+    vec4 viewPosition = viewMatrix * vec4(position, 1.0);
     vData = aData;
-    gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.0);
+    vNearFade = smoothstep(0.6, 2.4, -viewPosition.z);
+    gl_Position = projectionMatrix * viewPosition;
   }
 `;
 
 const WAKE_FRAGMENT_SHADER = `
-  varying vec3 vData;
+  varying vec4 vData;
+  varying float vNearFade;
   uniform sampler2D uFoam;
-  uniform vec3 uSunC;
+  uniform vec3 uFoamLight;
   uniform vec3 uSky;
 
   void main() {
-    float across = vData.x;
     float strength = vData.y;
-    float along = vData.z;
-    float edgeDistance = abs(across);
-    float edge = smoothstep(1.0, 0.45, edgeDistance) * (0.55 + 0.75 * smoothstep(0.2, 0.7, edgeDistance));
-    float coarseFoam = texture2D(uFoam, vec2(across * 0.22, along * 0.42)).r;
-    float fineFoam = texture2D(uFoam, vec2(across * 0.5 + 0.3, along * 1.1)).r;
-    float foam = coarseFoam * 0.6 + fineFoam * 0.5;
-    float coverage = smoothstep(1.0 - strength * 0.72, 1.3 - strength * 0.6, foam + 0.16);
-    float alpha = coverage * edge * min(1.0, strength * 1.6);
-    gl_FragColor = vec4(uSky * 0.9 + uSunC * 0.17, alpha * 0.7 * smoothstep(0.0, 0.25, strength));
+    vec2 water = vec2(vData.x * vData.w, vData.z);
+    float web = texture2D(uFoam, water * vec2(0.62, 0.4)).r;
+    float bubbles = texture2D(uFoam, water * vec2(1.7, 1.25) + 0.3).g;
+    float froth = texture2D(uFoam, water * 3.9 + 0.7).g;
+    float raggedEdge = abs(vData.x) + (0.42 - web) * 0.5 + (0.5 - bubbles) * 0.22;
+    float trail = smoothstep(0.62, 0.1, raggedEdge);
+    float rim = smoothstep(0.42, 0.66, raggedEdge) * smoothstep(0.98, 0.74, raggedEdge);
+    float density = strength * (trail * 0.78 + rim * 0.6);
+    float pattern = web * 0.5 + bubbles * 0.32 + froth * 0.26;
+    float foam = smoothstep(1.0 - density, 1.32 - density, pattern + 0.12);
+    float relief = 0.62 + 0.5 * froth + 0.3 * (bubbles - 0.4);
+    vec3 color = (uSky * 0.85 + uFoamLight * 0.075) * relief;
+    float alpha = foam * vNearFade * smoothstep(0.0, 0.2, strength);
+    gl_FragColor = vec4(color, alpha * 0.9);
   }
 `;
 
 interface WakeLight {
-  uSunC: IUniform;
+  uFoamLight: IUniform;
   uSky: IUniform;
   uFoam: IUniform;
+}
+
+export interface WakeHull {
+  position: Vector3;
+  rotation: Quaternion;
+  tel: { speed: number; wet: number; yawRate: number };
+  beam?: number;
+  stern?: number;
 }
 
 interface WakeSample {
@@ -54,13 +86,20 @@ interface WakeSample {
   distance: number;
 }
 
+function foamAmount(age: number): number {
+  const rising = Math.min(1, 0.25 + age / FOAM_RISE_TIME);
+  const fading = Math.max(0, 1 - age / SAMPLE_LIFETIME);
+  return rising * fading;
+}
+
 export class Wake {
   readonly mesh: Mesh<BufferGeometry, ShaderMaterial>;
   private samples: WakeSample[] = [];
-  private positions = new BufferAttribute(new Float32Array(SAMPLE_COUNT * FLOATS_PER_SAMPLE), 3);
-  private data = new BufferAttribute(new Float32Array(SAMPLE_COUNT * FLOATS_PER_SAMPLE), 3);
+  private positions = new BufferAttribute(new Float32Array(SAMPLE_COUNT * VERTICES_PER_SAMPLE * 3), 3);
+  private data = new BufferAttribute(new Float32Array(SAMPLE_COUNT * VERTICES_PER_SAMPLE * DATA_SIZE), DATA_SIZE);
   private timeSinceSample = 0;
   private distance = 0;
+  private contact = 0;
   private edgePoint = new Vector3();
 
   constructor(light: WakeLight) {
@@ -80,10 +119,11 @@ export class Wake {
     this.mesh.renderOrder = 3;
   }
 
-  update(dt: number, waves: WaveField, board: BoardPhysics, active: boolean): void {
+  update(dt: number, waves: WaveField, hull: WakeHull | null): void {
     this.timeSinceSample += dt;
-    if (this.timeSinceSample > SAMPLE_INTERVAL && active) {
-      this.addSample(board);
+    this.followContact(dt, hull);
+    if (this.timeSinceSample > SAMPLE_INTERVAL && hull) {
+      this.addSample(hull);
     }
     for (let i = 0; i < SAMPLE_COUNT; i++) {
       this.updateSample(i, dt, waves);
@@ -94,6 +134,7 @@ export class Wake {
 
   clear(): void {
     this.samples.length = 0;
+    this.contact = 0;
   }
 
   dispose(): void {
@@ -114,16 +155,22 @@ export class Wake {
     return geometry;
   }
 
-  private addSample(board: BoardPhysics): void {
-    const { speed, wet, yawRate } = board.tel;
+  private followContact(dt: number, hull: WakeHull | null): void {
+    const touchesWater = hull !== null && hull.tel.wet > TOUCHING_WET;
+    const rate = touchesWater ? CONTACT_GAIN : -CONTACT_LOSS;
+    this.contact = Math.min(1, Math.max(0, this.contact + rate * dt));
+  }
+
+  private addSample({ beam = BOARD_WAKE.beam, position, rotation, stern = BOARD_WAKE.stern, tel }: WakeHull): void {
+    const { speed, yawRate } = tel;
+    this.distance += speed * this.timeSinceSample;
     this.timeSinceSample = 0;
-    this.distance += Math.min(1.4, speed * 0.072);
     this.samples.unshift({
-      position: new Vector3(0, 0, -0.7).applyQuaternion(board.rotation).add(board.position),
-      side: new Vector3(1, 0, 0).applyQuaternion(board.rotation),
+      position: new Vector3(0, 0, stern).applyQuaternion(rotation).add(position),
+      side: new Vector3(1, 0, 0).applyQuaternion(rotation),
       age: 0,
-      halfWidth: 0.15 + Math.min(0.2, speed * 0.013) + Math.min(0.3, Math.abs(yawRate) * 0.09),
-      strength: wet > 0.05 ? Math.min(1, Math.max(0, speed - 1.8) * 0.2) : 0,
+      halfWidth: beam + Math.min(0.2, speed * 0.013) + Math.min(0.3, Math.abs(yawRate) * 0.09),
+      strength: this.contact * Math.min(1, Math.max(0, speed - 1.8) * 0.2),
       distance: this.distance,
     });
     if (this.samples.length > SAMPLE_COUNT) {
@@ -134,41 +181,36 @@ export class Wake {
   private updateSample(index: number, dt: number, waves: WaveField): void {
     const isLive = index < this.samples.length;
     const sample = this.samples[index] ?? this.samples[this.samples.length - 1];
-    const offset = index * FLOATS_PER_SAMPLE;
+    const vertex = index * VERTICES_PER_SAMPLE;
     if (!sample) {
-      const data = this.data.array as Float32Array;
-      data[offset + 1] = 0;
-      data[offset + 4] = 0;
+      this.data.setY(vertex, 0);
+      this.data.setY(vertex + 1, 0);
       return;
     }
     if (isLive) {
       this.ageSample(sample, dt, waves);
     }
-    const alpha = isLive ? sample.strength * Math.max(0, 1 - sample.age / SAMPLE_LIFETIME) : 0;
-    this.writeEdge(offset, sample, -1, alpha, waves);
-    this.writeEdge(offset + 3, sample, 1, alpha, waves);
+    const alpha = isLive ? sample.strength * foamAmount(sample.age) : 0;
+    this.writeEdge(vertex, sample, -1, alpha, waves);
+    this.writeEdge(vertex + 1, sample, 1, alpha, waves);
   }
 
   private ageSample(sample: WakeSample, dt: number, waves: WaveField): void {
     const position = sample.position;
     sample.age += dt;
     const wave = waves.waveAt(position.x, position.z);
-    if (wave && WaveField.phase(wave, position.x) < 9) {
+    if (wave && WaveField.phase(wave, position.x) > WHITEWATER_PHASE) {
+      sample.strength *= Math.exp(-dt * WHITEWATER_FADE);
+    } else if (wave) {
       const height = Math.max(0, waves.height(position.x, position.z));
       position.z += Math.min(wave.c * 0.9, height * 2.6) * dt * 0.8;
     }
     sample.halfWidth += dt * SPREAD_SPEED;
   }
 
-  private writeEdge(offset: number, sample: WakeSample, side: number, alpha: number, waves: WaveField): void {
-    const positions = this.positions.array as Float32Array;
-    const data = this.data.array as Float32Array;
+  private writeEdge(vertex: number, sample: WakeSample, side: number, alpha: number, waves: WaveField): void {
     const point = this.edgePoint.copy(sample.position).addScaledVector(sample.side, side * sample.halfWidth);
-    positions[offset] = point.x;
-    positions[offset + 1] = waves.height(point.x, point.z) + 0.05;
-    positions[offset + 2] = point.z;
-    data[offset] = side;
-    data[offset + 1] = alpha;
-    data[offset + 2] = sample.distance;
+    this.positions.setXYZ(vertex, point.x, waves.height(point.x, point.z) + 0.05, point.z);
+    this.data.setXYZW(vertex, side, alpha, sample.distance, sample.halfWidth);
   }
 }

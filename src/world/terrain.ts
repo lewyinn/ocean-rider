@@ -1,5 +1,6 @@
 import { BufferAttribute, BufferGeometry, Mesh, MeshStandardMaterial, type IUniform, type Texture } from 'three';
-import { floorHeight, shoreline, smooth } from './terrainShape';
+import { smooth } from '../core/math';
+import { floorHeight, shoreline } from './terrainShape';
 
 export interface TerrainTextures {
   sand: Texture;
@@ -10,7 +11,12 @@ export interface TerrainTextures {
   grassNormal: Texture;
 }
 
-const COLUMNS = 420;
+export interface TerrainWeather {
+  swashTime: IUniform<number>;
+  rain: IUniform<number>;
+}
+
+const COLUMNS = 560;
 const ROWS = 300;
 const NEAR_ROWS = 0.42;
 const SEABED_LIMIT = -1.6;
@@ -20,6 +26,7 @@ const FRAGMENT_COMMON = `#include <common>
 varying vec3 vWp;
 varying vec3 vWn;
 uniform float uSwashTime;
+uniform float uRain;
 uniform sampler2D tSand;
 uniform sampler2D tWet;
 uniform sampler2D tGrass;
@@ -41,6 +48,7 @@ const FRAGMENT_COLOR = `
 float variation = grassNoise(vWp.xz * 0.013) - 0.25 + (grassNoise(vWp.xz * 0.0031) - 0.25) * 1.4;
 float wave = sin(uSwashTime * 0.55 + vWp.x * 0.011) + 0.45 * sin(uSwashTime * 0.93 + vWp.x * 0.027 + 1.3);
 gWet = smoothstep(0.95, 0.42, vWp.y - 0.156 * wave + variation * 0.25);
+gWet = max(gWet, uRain * clamp(0.62 + variation * 1.1, 0.0, 1.0));
 gGrass = smoothstep(3.7, 4.7, vWp.y + variation * 3.0);
 
 vec3 dry = untiled(tSand, vWp.xz, 0.21) * vec3(1.26, 1.16, 1.0);
@@ -50,8 +58,12 @@ vec3 meadow = untiled(tGrass, vWp.xz, 0.055) * vec3(0.66, 0.96, 0.42);
 float canopy = 0.4 * grassNoise(vWp.xz * 0.0053);
 canopy += 0.35 * grassNoise(vWp.xz * 0.021);
 canopy += 0.25 * grassNoise(vWp.xz * 0.077);
-vec3 forest = mix(vec3(0.03, 0.055, 0.016), vec3(0.15, 0.23, 0.065), smoothstep(0.1, 0.34, canopy));
+vec3 forest = mix(vec3(0.026, 0.042, 0.014), vec3(0.07, 0.105, 0.032), smoothstep(0.1, 0.34, canopy));
 meadow = mix(meadow, forest, smoothstep(8.0, 20.0, vWp.y + variation * 4.0));
+
+float gullies = grassNoise(vec2(vWp.x * 0.019, vWp.y * 0.004)) + canopy;
+vec3 rock = mix(vec3(0.026, 0.026, 0.022), vec3(0.085, 0.08, 0.062), gullies * 1.4);
+meadow = mix(meadow, rock, smoothstep(0.8, 0.62, vWn.y + variation * 0.12));
 
 diffuseColor.rgb = mix(mix(dry, wet, gWet), meadow, gGrass);
 gWet *= 1.0 - gGrass;`;
@@ -65,11 +77,15 @@ const FRAGMENT_NORMAL = `{
   normal = normalize((viewMatrix * vec4(worldNormal, 0.0)).xyz);
 }`;
 
-function createMaterial(textures: TerrainTextures, swashTime: IUniform): MeshStandardMaterial {
+const FRAGMENT_LOW_SUN = `#include <lights_fragment_end>
+reflectedLight.directDiffuse *= 2.6;`;
+
+function createMaterial(textures: TerrainTextures, weather: TerrainWeather): MeshStandardMaterial {
   const material = new MeshStandardMaterial({ map: textures.sand, normalMap: textures.sandNormal, roughness: 1 });
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, {
-      uSwashTime: swashTime,
+      uSwashTime: weather.swashTime,
+      uRain: weather.rain,
       tSand: { value: textures.sand },
       tWet: { value: textures.wetSand },
       tGrass: { value: textures.grass },
@@ -92,7 +108,8 @@ function createMaterial(textures: TerrainTextures, swashTime: IUniform): MeshSta
         '#include <roughnessmap_fragment>',
         'float roughnessFactor = mix(0.95, 0.16, smoothstep(0.45, 1.0, gWet));',
       )
-      .replace('#include <normal_fragment_maps>', FRAGMENT_NORMAL);
+      .replace('#include <normal_fragment_maps>', FRAGMENT_NORMAL)
+      .replace('#include <lights_fragment_end>', FRAGMENT_LOW_SUN);
   };
   return material;
 }
@@ -100,7 +117,7 @@ function createMaterial(textures: TerrainTextures, swashTime: IUniform): MeshSta
 function columnX(column: number): number {
   const side = (column / (COLUMNS - 1)) * 2 - 1;
   const distance = Math.abs(side);
-  return Math.sign(side) * (distance * 700 + Math.pow(distance, 3.2) * 2600);
+  return Math.sign(side) * (distance * 1900 + Math.pow(distance, 3.2) * 1900);
 }
 
 function rowZ(row: number): number {
@@ -151,8 +168,8 @@ function createUvs(positions: Float32Array): Float32Array<ArrayBuffer> {
   return uvs;
 }
 
-export function createTerrain(textures: TerrainTextures, swashTime: IUniform): { land: Mesh; seabed: Mesh } {
-  const material = createMaterial(textures, swashTime);
+export function createTerrain(textures: TerrainTextures, weather: TerrainWeather): { land: Mesh; seabed: Mesh } {
+  const material = createMaterial(textures, weather);
   const positions = createPositions();
   const triangles = createTriangles(positions);
   const surface = new BufferGeometry();

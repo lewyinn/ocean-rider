@@ -1,10 +1,20 @@
-import { BufferGeometry, Color, MeshPhysicalMaterial, MeshStandardMaterial, SkinnedMesh } from 'three';
+import {
+  BufferGeometry,
+  Color,
+  MeshPhysicalMaterial,
+  MeshStandardMaterial,
+  SkinnedMesh,
+  type Object3D,
+} from 'three';
+import { createShortsMaterial } from './clothMaterial';
+import { RIM_LIGHT } from './rimLight';
+import { createShirt } from './shirt';
 
 const SHORTS_LOW = 0.74;
 const SHORTS_HIGH = 0.99;
 const SHORTS_HALF_WIDTH = 0.3;
 
-const SUBSURFACE_LIGHT = `#include <lights_fragment_end>
+const SUBSURFACE_LIGHT = `${RIM_LIGHT}
 #if NUM_DIR_LIGHTS > 0
 {
   float facing = dot(normal, directionalLights[0].direction);
@@ -14,14 +24,14 @@ const SUBSURFACE_LIGHT = `#include <lights_fragment_end>
 }
 #endif`;
 
-function createSkinMaterial(source: MeshStandardMaterial): MeshPhysicalMaterial {
+export function createSkinMaterial(source: MeshStandardMaterial): MeshPhysicalMaterial {
   const skin = new MeshPhysicalMaterial({
     map: source.map,
     color: new Color(0.84, 0.93, 0.98),
-    roughness: 0.62,
-    clearcoat: 0.18,
-    clearcoatRoughness: 0.38,
-    specularIntensity: 0.5,
+    roughness: 0.55,
+    clearcoat: 0.42,
+    clearcoatRoughness: 0.3,
+    specularIntensity: 0.6,
   });
   skin.onBeforeCompile = (shader) => {
     shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_end>', SUBSURFACE_LIGHT);
@@ -50,7 +60,26 @@ function removeSkinUnderShorts(geometry: BufferGeometry): void {
   geometry.setIndex(visible);
 }
 
-export function prepareSurferMesh(mesh: SkinnedMesh): void {
+export function createHairMaterial(source: MeshStandardMaterial): MeshStandardMaterial {
+  const hair = source.clone();
+  hair.roughness = 0.62;
+  hair.metalness = 0;
+  hair.color.setScalar(0.62);
+  hair.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace('#include <lights_fragment_end>', RIM_LIGHT);
+  };
+  return hair;
+}
+
+export function prepareSurfer(model: Object3D): void {
+  const body = model.getObjectByName('Body') as SkinnedMesh;
+  body.parent!.add(createShirt(body));
+  model.traverse((object) => {
+    if (object instanceof SkinnedMesh) prepareSurferMesh(object);
+  });
+}
+
+function prepareSurferMesh(mesh: SkinnedMesh): void {
   const material = mesh.material as MeshStandardMaterial;
   mesh.castShadow = mesh.name !== 'Eyelashes' && mesh.name !== 'Eyebrows';
   mesh.receiveShadow = true;
@@ -62,9 +91,6 @@ export function prepareSurferMesh(mesh: SkinnedMesh): void {
     mesh.material = createSkinMaterial(material);
     removeSkinUnderShorts(mesh.geometry);
   }
-  if (mesh.name === 'Hair') {
-    material.roughness = 0.78;
-    material.metalness = 0;
-    material.color.setScalar(0.62);
-  }
+  if (mesh.name === 'Hair') mesh.material = createHairMaterial(material);
+  if (mesh.name === 'Boardshorts') mesh.material = createShortsMaterial(material);
 }

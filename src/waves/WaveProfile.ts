@@ -1,3 +1,5 @@
+import { clamp01, lerp, smooth } from '../core/math';
+
 export const NS = 192;
 export const NK = 96;
 export const BACK = 9;
@@ -32,18 +34,9 @@ interface SurfacePoint {
 const TROUGH: Point = [1.2, -0.1];
 const LIP_THROW_SPEED = 1.02;
 
-const clamp = (x: number, min = 0, max = 1) => (x < min ? min : x > max ? max : x);
+const swellFront = (z: number) => Math.pow(0.5 + 0.5 * Math.cos(Math.PI * clamp01(z / FRONT)), 1.7);
 
-const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-
-const smooth = (from: number, to: number, x: number) => {
-  const t = clamp((x - from) / (to - from));
-  return t * t * (3 - 2 * t);
-};
-
-const swellFront = (z: number) => Math.pow(0.5 + 0.5 * Math.cos(Math.PI * clamp(z / FRONT)), 1.7);
-
-const swellBack = (z: number) => Math.pow(0.5 + 0.5 * Math.cos(Math.PI * clamp(-z / BACK)), 1.5);
+const swellBack = (z: number) => Math.pow(0.5 + 0.5 * Math.cos(Math.PI * clamp01(-z / BACK)), 1.5);
 
 export function kToRow(k: number): number {
   let u: number;

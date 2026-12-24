@@ -1,4 +1,6 @@
+import type { Crowd } from '../people/People';
 import type { WeatherId } from '../world/WeatherSystem';
+import { BOARD_IDS, SHIRT_CHOICES, SHORTS_IDS, type BoardId, type ShirtChoice, type ShortsId } from './gear';
 
 export type QualityId = 'low' | 'medium' | 'high' | 'ultra';
 
@@ -12,7 +14,9 @@ interface Quality {
   speedBlur: boolean;
   particles: number;
   foliage: number;
+  grassPatches: number;
   aniso: number;
+  crowd: Crowd;
 }
 
 export const QUALITY: Record<QualityId, Quality> = {
@@ -20,13 +24,15 @@ export const QUALITY: Record<QualityId, Quality> = {
     label: 'Low',
     pixelRatio: 0.7,
     ocean: [240, 420],
-    shadow: 0,
+    shadow: 1024,
     ssao: false,
     bloom: false,
     speedBlur: false,
     particles: 900,
     foliage: 180,
+    grassPatches: 3,
     aniso: 1,
+    crowd: { size: 3, distance: 55 },
   },
   medium: {
     label: 'Medium',
@@ -38,7 +44,9 @@ export const QUALITY: Record<QualityId, Quality> = {
     speedBlur: true,
     particles: 2200,
     foliage: 300,
+    grassPatches: 5,
     aniso: 2,
+    crowd: { size: 5, distance: 80 },
   },
   high: {
     label: 'High',
@@ -50,7 +58,9 @@ export const QUALITY: Record<QualityId, Quality> = {
     speedBlur: true,
     particles: 4500,
     foliage: 420,
+    grassPatches: 7,
     aniso: 4,
+    crowd: { size: 8, distance: 110 },
   },
   ultra: {
     label: 'Ultra',
@@ -62,7 +72,9 @@ export const QUALITY: Record<QualityId, Quality> = {
     speedBlur: true,
     particles: 8000,
     foliage: 700,
+    grassPatches: 11,
     aniso: 8,
+    crowd: { size: 14, distance: 160 },
   },
 };
 
@@ -79,6 +91,9 @@ export interface Settings {
   sensitivity: number;
   shake: number;
   weather: WeatherId;
+  board: BoardId;
+  shorts: ShortsId;
+  shirt: ShirtChoice;
 }
 
 const DEFAULTS: Settings = {
@@ -94,6 +109,9 @@ const DEFAULTS: Settings = {
   sensitivity: 1,
   shake: 1,
   weather: 'perfect',
+  board: 'allround',
+  shorts: 'navy',
+  shirt: 'cream',
 };
 
 const STORAGE_KEY = 'ocean-rider.settings.v1';
@@ -124,6 +142,9 @@ export function loadSettings(gpu = ''): Settings {
   }
   if (!(settings.quality in QUALITY)) settings.quality = DEFAULTS.quality;
   if (!WEATHER_IDS.includes(settings.weather)) settings.weather = DEFAULTS.weather;
+  if (!BOARD_IDS.includes(settings.board)) settings.board = DEFAULTS.board;
+  if (!SHORTS_IDS.includes(settings.shorts)) settings.shorts = DEFAULTS.shorts;
+  if (!SHIRT_CHOICES.includes(settings.shirt)) settings.shirt = DEFAULTS.shirt;
   return settings;
 }
 

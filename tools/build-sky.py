@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -11,7 +12,7 @@ SOURCE = ROOT / '.asset-cache/hdr'
 OUT = ROOT / 'public/assets/sky'
 
 SKIES = {
-    'sunny': ('kloofendal_48d_partly_cloudy_puresky', (.62, -.78)),
+    'sunset': ('wasteland_clouds_puresky', (.89, -.46)),
     'overcast': ('kloofendal_overcast_puresky', (.5, -.86)),
     'storm': ('overcast_soil_puresky', (-.5, -.86)),
 }
@@ -148,10 +149,18 @@ def build(item):
     )
 
 
+def read_metadata():
+    path = OUT / 'sky.json'
+    stored = json.loads(path.read_text()) if path.exists() else {}
+    return {name: entry for name, entry in stored.items() if name in SKIES}
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
+    chosen = {name: SKIES[name] for name in sys.argv[1:] or SKIES}
     with ProcessPoolExecutor(3) as executor:
-        metadata = dict(executor.map(build, SKIES.items()))
+        built = dict(executor.map(build, chosen.items()))
+    metadata = {**read_metadata(), **built}
     (OUT / 'sky.json').write_text(json.dumps(metadata, indent=2))
     print(json.dumps(metadata))
     for path in sorted(OUT.iterdir()):

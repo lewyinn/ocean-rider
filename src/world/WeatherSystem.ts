@@ -16,10 +16,11 @@ import {
   type WebGLRenderTarget,
 } from 'three';
 import type { AssetLoader } from '../core/AssetLoader';
+import { clamp01, lerp } from '../core/math';
 import type { OceanRenderer } from '../ocean/OceanRenderer';
 import type { WaveField } from '../waves/WaveField';
 import { averageSkyLight, HORIZON_DIRECTIONS, horizonColors } from './skyAnalysis';
-import { SKY_GLSL } from './skyGlsl';
+import { GLOW, SKY_GLSL } from './skyGlsl';
 import { mixPresets, WEATHER, type SkyId, type WeatherId, type WeatherPreset } from './weatherPresets';
 
 export { WEATHER, type WeatherId } from './weatherPresets';
@@ -37,6 +38,8 @@ interface SkyLighting {
 
 const SUN_DISTANCE = 80;
 const FOG_SCALE = 1.15;
+const HIDDEN_SUN = 0.8;
+const CLEAR_SUN = 3;
 
 const DOME_VERTEX = `
 varying vec3 vDir;
@@ -79,11 +82,11 @@ void main() {
     ? movingSky(direction, sunAlignment)
     : skyColor(vec3(direction.x, 0.004, direction.z), 2.0);
   float disc = smoothstep(0.99992, 0.99997, sunAlignment) * 18.0;
-  float halo = pow(sunAlignment, 900.0) * 0.9 + pow(sunAlignment, 60.0) * 0.045;
+  float halo = pow(sunAlignment, 900.0) * 0.9 + pow(sunAlignment, 60.0) * 0.06 + pow(sunAlignment, 9.0) * 0.02;
   gl_FragColor = vec4(color + uSunCol * (disc + halo), 1.0);
 }`;
 
-const lerp = (from: number, to: number, amount: number) => from + (to - from) * amount;
+const sunVisibility = (preset: WeatherPreset) => clamp01((preset.sun[0] - HIDDEN_SUN) / (CLEAR_SUN - HIDDEN_SUN));
 
 export class WeatherSystem {
   readonly sun = new DirectionalLight(0xffffff, 1);
@@ -97,11 +100,13 @@ export class WeatherSystem {
     uSkyRows: { value: 0.5166 },
     uSkyGain: { value: 1 },
     uSkyTint: { value: new Vector3(1, 1, 1) },
+    uGlow: { value: new Vector3(1, 1, 1) },
+    uGlowDir: { value: this.sunDirection },
   };
   current: WeatherId = 'perfect';
+  look: WeatherPreset = WEATHER.perfect;
   wind = WEATHER.perfect.wind;
   rain = 0;
-  exposure = WEATHER.perfect.exposure;
 
   private readonly dome: Mesh<SphereGeometry, ShaderMaterial>;
   private readonly pmrem: PMREMGenerator;
@@ -196,7 +201,7 @@ export class WeatherSystem {
     waves.sea.chop = preset.chop;
     this.wind = preset.wind;
     this.rain = preset.rain;
-    this.exposure = preset.exposure;
+    this.look = preset;
   }
 
   dispose(): void {
@@ -279,10 +284,11 @@ export class WeatherSystem {
     uniforms.uSkyMix.value = blend;
     uniforms.uSkyGain.value = preset.skyGain;
     (uniforms.uSkyTint.value as Vector3).fromArray(preset.skyTint);
+    (uniforms.uGlow.value as Vector3).fromArray(preset.glow);
     this.sunDirection.lerpVectors(this.fromSun, this.toSun, blend).normalize();
     this.skyLight.lerpVectors(this.fromLight, this.toLight, blend);
     dome.uTime.value = time;
-    (dome.uSunCol.value as Vector3).fromArray(preset.sun).multiplyScalar(Math.min(1, preset.sun[0] / 2));
+    (dome.uSunCol.value as Vector3).fromArray(preset.sun).multiplyScalar(sunVisibility(preset));
   }
 
   private updateFog(preset: WeatherPreset, blend: number, view: Vector3): void {
@@ -294,10 +300,14 @@ export class WeatherSystem {
     const first = Math.floor(position) % HORIZON_DIRECTIONS;
     const second = (first + 1) % HORIZON_DIRECTIONS;
     const fraction = position - Math.floor(position);
+    const viewLength = Math.max(0.01, Math.hypot(view.x, view.z));
+    const towardsSun = Math.max(0, (view.x * this.sunDirection.x + view.z * this.sunDirection.z) / viewLength);
+    const glowAmount = lerp(GLOW.around, 1, towardsSun * towardsSun);
     const channel = (index: number) =>
       lerp(this.horizon[first * 3 + index], this.horizon[second * 3 + index], fraction) *
       preset.skyGain *
-      preset.skyTint[index];
+      preset.skyTint[index] *
+      lerp(1, preset.glow[index], glowAmount);
     this.fog.color.setRGB(channel(0), channel(1), channel(2));
     this.fog.density = preset.fog * FOG_SCALE;
   }
@@ -326,5 +336,6 @@ export class WeatherSystem {
     uniforms.uRipple.value = preset.ripple;
     uniforms.uWhitecaps.value = preset.whitecaps;
     uniforms.uFogDensity.value = preset.fog;
+    uniforms.uWaveGlow.value = preset.waveGlow;
   }
 }

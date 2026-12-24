@@ -11,6 +11,7 @@ import {
   type Texture,
   type WebGLRenderer,
 } from 'three';
+import { clamp01 } from '../core/math';
 import { createRandom } from '../core/random';
 
 interface CrownShape {
@@ -120,10 +121,10 @@ class CrownPainter {
       const x = cluster.x + Math.cos(angle) * distance * 1.25;
       const y = cluster.y + Math.sin(angle) * distance * 0.72;
       const facing = 0.45 - ((y - cluster.y) / cluster.radius) * 0.5 + (random() - 0.5) * 0.45;
-      const light = Math.max(0, Math.min(1, facing)) * (1.08 - (y / CELL) * 0.75);
-      const red = (26 + light * 74) * tone;
-      const green = (46 + light * 96) * tone;
-      const blue = 17 + light * 30;
+      const light = clamp01(facing) * (1.02 - (y / CELL) * 0.35);
+      const red = (36 + light * 48) * tone;
+      const green = (58 + light * 58) * tone;
+      const blue = 22 + light * 22;
       context.fillStyle = `rgb(${red},${green},${blue})`;
       context.beginPath();
       context.ellipse(x, y, 1.6 + random() * 3.4, 1 + random() * 1.6, random() * Math.PI, 0, FULL_TURN);

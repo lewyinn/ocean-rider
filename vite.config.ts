@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
 
-const CHUNK_LIMIT_WITH_INLINED_RAPIER_WASM_KB = 3200;
+const CHUNK_LIMIT_WITH_INLINED_RAPIER_WASM_KB = 5500;
 
 export default defineConfig({
   base: './',
