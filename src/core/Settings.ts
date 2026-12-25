@@ -32,7 +32,7 @@ export const QUALITY: Record<QualityId, Quality> = {
     foliage: 180,
     grassPatches: 3,
     aniso: 1,
-    crowd: { size: 3, distance: 55 },
+    crowd: { size: 8, distance: 40, farthest: 150 },
   },
   medium: {
     label: 'Medium',
@@ -46,7 +46,7 @@ export const QUALITY: Record<QualityId, Quality> = {
     foliage: 300,
     grassPatches: 5,
     aniso: 2,
-    crowd: { size: 5, distance: 80 },
+    crowd: { size: 12, distance: 55, farthest: 210 },
   },
   high: {
     label: 'High',
@@ -60,7 +60,7 @@ export const QUALITY: Record<QualityId, Quality> = {
     foliage: 420,
     grassPatches: 7,
     aniso: 4,
-    crowd: { size: 8, distance: 110 },
+    crowd: { size: 18, distance: 75, farthest: 280 },
   },
   ultra: {
     label: 'Ultra',
@@ -74,7 +74,7 @@ export const QUALITY: Record<QualityId, Quality> = {
     foliage: 700,
     grassPatches: 11,
     aniso: 8,
-    crowd: { size: 14, distance: 160 },
+    crowd: { size: 28, distance: 100, farthest: 380 },
   },
 };
 

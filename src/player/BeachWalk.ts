@@ -1,6 +1,8 @@
 import { Quaternion, Vector3 } from 'three';
 import { approach, clamp } from '../core/math';
-import { SEATS, SOLIDS, SWING, swingAngle, type Posture, type Seat, type Solid } from '../world/beachLayout';
+import { SEATS, SWING, swingAngle } from '../world/beachLayout';
+import { obstaclesNear, pushFromSolid, pushFromWall, type Push } from '../world/obstacles';
+import type { Posture, Seat, Solid } from '../world/places';
 import { COAST_REACH, floorHeight, shoreline } from '../world/terrainShape';
 
 export interface WalkIntent {
@@ -35,21 +37,24 @@ const CADENCE = { slowest: 0.6, perWalkSpeed: 0.35, perRunSpeed: 0.17, runsFrom:
 const FOOT = { side: 0.08, length: 0.06, walkReach: 0.25, runReach: 0.11, splay: -0.12 };
 const STANDING_STILL = 0.04;
 const FURTHEST_INLAND = 140;
+const DEEPEST_WADE = 0.95;
 const WADE_DRAG = { from: 0.25, to: 1.1, slowest: 0.45 };
 const BODY: BodyPart = { side: 0, forward: 0, radius: 0.3 };
 const CARRIED_BOARD = { side: -0.3, forward: 0.08, radius: 0.17, along: [-0.85, -0.45, 0.45, 0.85] };
-const NEARBY_SOLID = 3.5;
 const HEAD_ON_SLOWDOWN = 0.12;
 const SLOPE_REACH = 0.35;
-const SEAT_REACH = 2.2;
+const SEAT_REACH = 1.9;
+const BOARD_REACH = 2.4;
 const SECONDS_TO_SETTLE = 0.5;
-const PLANTED_BOARD = { forward: -0.15, buried: 0.14, lean: 0.1 };
+const PLANTED_BOARD = { side: -0.75, forward: 0.5, behindSeat: -0.15, buried: 0.14, lean: 0.1 };
 
-const STEP_AWAY: Record<Posture, number> = { beanBag: 1.5, sunbed: 1.9, log: 1.25, swing: 0.8 };
-const BOARD_SIDE: Record<Posture, number> = { beanBag: -0.95, sunbed: -0.85, log: -1.35, swing: -2 };
+const STEP_AWAY: Record<Posture, number> = { beanBag: 1.5, sunbed: 1.9, log: 1.25, swing: 0.8, chair: -0.75 };
+const BOARD_SIDE: Record<Posture, number> = { beanBag: -0.95, sunbed: -0.85, log: -1.35, swing: -2, chair: -0.8 };
 
 const AXIS_X = new Vector3(1, 0, 0);
 const AXIS_Y = new Vector3(0, 1, 0);
+
+const SEATS_BY_POSITION = [...SEATS].sort((a, b) => a.x - b.x);
 
 export function stillWaterDepth(x: number, z: number): number {
   return Math.max(0, -floorHeight(x, z));
@@ -58,6 +63,17 @@ export function stillWaterDepth(x: number, z: number): number {
 function bodyWithBoard(boardHalfLength: number): BodyPart[] {
   const { along, side, forward, radius } = CARRIED_BOARD;
   return [BODY, ...along.map((share) => ({ side, forward: forward + share * boardHalfLength, radius }))];
+}
+
+function firstSeatFrom(x: number): number {
+  let low = 0;
+  let high = SEATS_BY_POSITION.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (SEATS_BY_POSITION[middle].x < x) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 export class BeachWalk {
@@ -72,12 +88,13 @@ export class BeachWalk {
   acceleration = 0;
   stride = 0;
   strideLength = 0;
+  hasBoard = true;
   seat: Seat | null = null;
   takenSeats: ReadonlySet<Seat> = new Set();
   bystanders: readonly Solid[] = [];
   private seatedTime = 0;
   private boardHalfLength = 0.93;
-  private bodyParts = bodyWithBoard(this.boardHalfLength);
+  private carriedParts = bodyWithBoard(this.boardHalfLength);
   private readonly tilt = new Quaternion();
 
   get waterDepth(): number {
@@ -100,6 +117,15 @@ export class BeachWalk {
     return Math.cos(this.heading) < -0.4;
   }
 
+  get isBoardPlanted(): boolean {
+    return this.seat !== null || !this.hasBoard;
+  }
+
+  get isNearPlantedBoard(): boolean {
+    const { plantedPosition, position } = this;
+    return !this.hasBoard && Math.hypot(plantedPosition.x - position.x, plantedPosition.z - position.z) < BOARD_REACH;
+  }
+
   get footfall(): Footfall {
     const { heading, position } = this;
     const foot = Math.floor(this.stride * 2) % 2 === 0 ? 1 : -1;
@@ -116,14 +142,10 @@ export class BeachWalk {
     };
   }
 
-  carryBoard(halfLength: number): void {
+  useBoard(halfLength: number): void {
+    this.plantedPosition.y += halfLength - this.boardHalfLength;
     this.boardHalfLength = halfLength;
-    this.bodyParts = bodyWithBoard(halfLength);
-    if (this.seat) this.plantBoard(this.seat);
-  }
-
-  carryNothing(): void {
-    this.bodyParts = [BODY];
+    this.carriedParts = bodyWithBoard(halfLength);
   }
 
   begin(x: number, z: number, heading: number, speed = 0): void {
@@ -133,6 +155,7 @@ export class BeachWalk {
     this.turnRate = 0;
     this.acceleration = 0;
     this.seat = null;
+    this.hasBoard = true;
     this.velocity.set(0, 0, 0);
     this.stayOnGround();
   }
@@ -146,7 +169,9 @@ export class BeachWalk {
     const { x, z } = this.position;
     let nearest: Seat | null = null;
     let nearestDistance = SEAT_REACH;
-    for (const seat of SEATS) {
+    for (let index = firstSeatFrom(x - SEAT_REACH); index < SEATS_BY_POSITION.length; index++) {
+      const seat = SEATS_BY_POSITION[index];
+      if (seat.x > x + SEAT_REACH) break;
       const distance = Math.hypot(seat.x - x, seat.z - z);
       if (distance < nearestDistance && !this.takenSeats.has(seat)) {
         nearest = seat;
@@ -165,7 +190,16 @@ export class BeachWalk {
     this.strideLength = 0;
     this.velocity.set(0, 0, 0);
     this.heading = seat.yaw;
-    this.plantBoard(seat);
+    if (this.hasBoard) this.plantBoard(BOARD_SIDE[seat.posture], PLANTED_BOARD.behindSeat, seat);
+  }
+
+  putDownBoard(): void {
+    this.plantBoard(PLANTED_BOARD.side, PLANTED_BOARD.forward, this.position);
+    this.hasBoard = false;
+  }
+
+  pickUpBoard(): void {
+    this.hasBoard = true;
   }
 
   private rest(dt: number, intent: WalkIntent, seat: Seat, time: number): void {
@@ -193,24 +227,27 @@ export class BeachWalk {
     this.stayOnGround();
   }
 
-  private plantBoard(seat: Seat): void {
-    const { plantedPosition, plantedRotation, tilt } = this;
-    plantedRotation.setFromAxisAngle(AXIS_Y, seat.yaw);
-    plantedPosition.set(BOARD_SIDE[seat.posture], 0, PLANTED_BOARD.forward).applyQuaternion(plantedRotation);
-    plantedPosition.x += seat.x;
-    plantedPosition.z += seat.z;
+  private plantBoard(side: number, forward: number, beside: { x: number; z: number }): void {
+    const { heading, plantedPosition, plantedRotation, tilt } = this;
+    plantedRotation.setFromAxisAngle(AXIS_Y, heading);
+    plantedPosition.set(side, 0, forward).applyQuaternion(plantedRotation);
+    plantedPosition.x += beside.x;
+    plantedPosition.z += beside.z;
     const ground = floorHeight(plantedPosition.x, plantedPosition.z);
     plantedPosition.y = ground + this.boardHalfLength - PLANTED_BOARD.buried;
     plantedRotation.multiply(tilt.setFromAxisAngle(AXIS_X, -Math.PI / 2 - PLANTED_BOARD.lean));
   }
 
   private move(dt: number, intent: WalkIntent): void {
+    const { position, velocity } = this;
+    const { x, z } = position;
     this.turn(dt, intent);
     this.changeSpeed(dt, this.wantedSpeed(intent));
-    this.velocity.set(Math.sin(this.heading), 0, Math.cos(this.heading)).multiplyScalar(this.speed);
-    this.position.addScaledVector(this.velocity, dt);
+    velocity.set(Math.sin(this.heading), 0, Math.cos(this.heading)).multiplyScalar(this.speed);
+    position.addScaledVector(velocity, dt);
     this.advanceStride(dt);
-    this.stayOutsideSolids();
+    this.stayOutsideObstacles();
+    if (!this.hasBoard && this.waterDepth > DEEPEST_WADE) position.set(x, 0, z);
     this.stayOnGround();
   }
 
@@ -249,34 +286,28 @@ export class BeachWalk {
     this.rotation.setFromAxisAngle(AXIS_Y, this.heading);
   }
 
-  private stayOutsideSolids(): void {
-    for (const solid of SOLIDS) this.stayOutside(solid);
-    for (const person of this.bystanders) this.stayOutside(person);
+  private stayOutsideObstacles(): void {
+    const { solids, walls } = obstaclesNear(this.position.x);
+    const parts = this.hasBoard ? this.carriedParts : [BODY];
+    for (const part of parts) {
+      for (const solid of solids) this.keepOut(part, (x, z) => pushFromSolid(solid, x, z, part.radius));
+      for (const wall of walls) this.keepOut(part, (x, z) => pushFromWall(wall, x, z, part.radius));
+      for (const person of this.bystanders) this.keepOut(part, (x, z) => pushFromSolid(person, x, z, part.radius));
+    }
   }
 
-  private stayOutside(solid: Solid): void {
-    const { x, z } = this.position;
-    if (Math.abs(solid.x - x) > NEARBY_SOLID || Math.abs(solid.z - z) > NEARBY_SOLID) return;
-    for (const part of this.bodyParts) this.pushAwayFrom(solid, part);
+  private keepOut({ forward, side }: BodyPart, pushAt: (x: number, z: number) => Push | null): void {
+    const { heading, position } = this;
+    const sin = Math.sin(heading);
+    const cos = Math.cos(heading);
+    const push = pushAt(position.x + side * cos + forward * sin, position.z - side * sin + forward * cos);
+    if (!push) return;
+    position.x += push.outX * push.distance;
+    position.z += push.outZ * push.distance;
+    this.slowAgainst(push);
   }
 
-  private pushAwayFrom(solid: Solid, { side, forward, radius }: BodyPart): void {
-    const { position } = this;
-    const sin = Math.sin(this.heading);
-    const cos = Math.cos(this.heading);
-    const reach = solid.radius + radius;
-    const offsetX = position.x + side * cos + forward * sin - solid.x;
-    const offsetZ = position.z - side * sin + forward * cos - solid.z;
-    const distance = Math.hypot(offsetX, offsetZ);
-    if (distance >= reach || distance === 0) return;
-    const outX = offsetX / distance;
-    const outZ = offsetZ / distance;
-    position.x += outX * (reach - distance);
-    position.z += outZ * (reach - distance);
-    this.slowAgainst(outX, outZ);
-  }
-
-  private slowAgainst(outX: number, outZ: number): void {
+  private slowAgainst({ outX, outZ }: Push): void {
     const towards = -(outX * Math.sin(this.heading) + outZ * Math.cos(this.heading)) * Math.sign(this.speed);
     this.speed *= 1 - HEAD_ON_SLOWDOWN * Math.max(0, towards);
   }

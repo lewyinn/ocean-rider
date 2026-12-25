@@ -1,3 +1,4 @@
+import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,40 +12,62 @@ MAKEHUMAN_PACK = (
     'http://files.makehumancommunity.org/asset_packs/makehuman_system_assets/makehuman_system_assets_cc0.zip'
 )
 MACRO_TARGETS = 'targets/macrodetails/'
-
-MAKEHUMAN_FILES = (
-    '3dobjs/base.obj',
-    'rigs/default.mhskel',
-    'rigs/default_weights.mhw',
-    MACRO_TARGETS + 'caucasian-male-young.target',
-    MACRO_TARGETS + 'asian-male-young.target',
-    MACRO_TARGETS + 'universal-male-young-averagemuscle-averageweight.target',
-    MACRO_TARGETS + 'universal-male-young-maxmuscle-averageweight.target',
-    MACRO_TARGETS + 'universal-male-young-averagemuscle-minweight.target',
-    MACRO_TARGETS + 'universal-male-young-maxmuscle-minweight.target',
-    MACRO_TARGETS + 'proportions/male-young-averagemuscle-averageweight-idealproportions.target',
-    MACRO_TARGETS + 'height/male-young-averagemuscle-averageweight-maxheight.target',
+ETHNICITIES = ('african', 'asian', 'caucasian')
+BUILDS = (
+    'averagemuscle-averageweight',
+    'averagemuscle-minweight',
+    'averagemuscle-maxweight',
+    'maxmuscle-averageweight',
+    'maxmuscle-minweight',
 )
-PACK_FOLDERS = (
+SHAPES = (
+    'proportions/{sex}-young-averagemuscle-averageweight-idealproportions',
+    'height/{sex}-young-averagemuscle-averageweight-maxheight',
+)
+
+BASE_FILES = ('3dobjs/base.obj', 'rigs/default.mhskel', 'rigs/default_weights.mhw')
+PACK_FILES = (
     'skins/young_asian_male/',
+    'skins/young_caucasian_male/',
+    'skins/young_african_male/',
+    'skins/middleage_asian_male/',
+    'skins/young_asian_female/',
+    'skins/young_caucasian_female/',
+    'skins/young_african_female/',
+    'hair/short01/',
     'hair/short02/',
+    'hair/short04/',
+    'hair/bob01/',
+    'hair/long01/',
+    'hair/ponytail01/',
     'eyebrows/eyebrow001/',
+    'eyebrows/eyebrow006/',
     'eyelashes/eyelashes01/',
-    'eyes/',
+    'eyes/high-poly/',
+    'eyes/materials/brown_eye.png',
 )
 HDRIS = (
-    'kloofendal_48d_partly_cloudy_puresky',
+    'wasteland_clouds_puresky',
     'kloofendal_overcast_puresky',
     'overcast_soil_puresky',
 )
 
 
-def list_downloads():
-    downloads = [(MAKEHUMAN_DATA + file, MAKEHUMAN_CACHE / Path(file).name) for file in MAKEHUMAN_FILES]
-    for name in HDRIS:
-        url = f'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k/{name}_4k.hdr'
-        downloads.append((url, CACHE / 'hdr' / f'{name}.hdr'))
-    return downloads
+def list_targets(sex):
+    targets = [f'{ethnicity}-{sex}-young' for ethnicity in ETHNICITIES]
+    targets += [f'universal-{sex}-young-{build}' for build in BUILDS]
+    targets += [shape.format(sex=sex) for shape in SHAPES]
+    return [f'{MACRO_TARGETS}{target}.target' for target in targets]
+
+
+def list_people():
+    files = [*BASE_FILES, *list_targets('male'), *list_targets('female')]
+    return [(MAKEHUMAN_DATA + file, MAKEHUMAN_CACHE / Path(file).name) for file in files]
+
+
+def list_skies():
+    folder = 'https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/4k'
+    return [(f'{folder}/{name}_4k.hdr', CACHE / 'hdr' / f'{name}.hdr') for name in HDRIS]
 
 
 def fetch(download):
@@ -57,19 +80,27 @@ def fetch(download):
     print('fetched', destination.name)
 
 
+def fetch_all(downloads):
+    with ThreadPoolExecutor(6) as executor:
+        list(executor.map(fetch, downloads))
+
+
 def extract_makehuman_pack():
-    if (MAKEHUMAN_CACHE / 'eyes/high-poly/high-poly.obj').exists():
-        return
     pack = open_zip(MAKEHUMAN_PACK)
     for name in pack.namelist():
-        if name.startswith(PACK_FOLDERS) and not name.endswith('/'):
+        is_wanted = name.startswith(PACK_FILES) and not name.endswith(('/', '.thumb'))
+        if is_wanted and not (MAKEHUMAN_CACHE / name).exists():
             pack.extract(name, MAKEHUMAN_CACHE)
+            print('fetched', name)
 
 
 def main():
-    with ThreadPoolExecutor(6) as executor:
-        list(executor.map(fetch, list_downloads()))
-    extract_makehuman_pack()
+    wanted = sys.argv[1:] or ['people', 'skies']
+    if 'people' in wanted:
+        fetch_all(list_people())
+        extract_makehuman_pack()
+    if 'skies' in wanted:
+        fetch_all(list_skies())
 
 
 if __name__ == '__main__':

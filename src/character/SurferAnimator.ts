@@ -3,9 +3,10 @@ import { approach, clamp, clamp01, easeInOut } from '../core/math';
 import type { BoardPhysics } from '../physics/BoardPhysics';
 import type { BeachWalk } from '../player/BeachWalk';
 import type { PlayerController } from '../player/PlayerController';
-import type { Posture } from '../world/beachLayout';
+import type { Posture } from '../world/places';
 import { FrameBlend } from './FrameBlend';
 import { Gait, gaitOf } from './Gait';
+import { holdCup, sipAt } from './holding';
 import { paddlePose } from './paddlePose';
 import {
   AIR,
@@ -31,6 +32,7 @@ import {
   TUBE,
   TUCK,
   TUMBLE,
+  FREE_HANDS,
   WOBBLE,
 } from './poses';
 import { restPose } from './restPose';
@@ -74,6 +76,7 @@ const TUMBLE_SWINGS = [
 ] as const;
 
 export class SurferAnimator {
+  isHoldingCup = false;
   private readonly pose = clonePose(PRONE);
   private readonly target = clonePose(PRONE);
   private readonly weights = new Map<string, number>();
@@ -86,7 +89,8 @@ export class SurferAnimator {
   private readonly frameBlend = new FrameBlend();
   private footing: Footing = 'board';
   private secondsOnFeet = 0;
-  private readonly gait = new Gait(CARRY_BOARD, ['left']);
+  private readonly gaitWithBoard = new Gait(CARRY_BOARD, ['left']);
+  private readonly gaitWithoutBoard = new Gait(FREE_HANDS, ['left', 'right']);
   private readonly scratch = new Vector3();
   private readonly scratchRotation = new Quaternion();
   private stroke = 0;
@@ -200,13 +204,16 @@ export class SurferAnimator {
     const gait = gaitOf(walk, time);
     gait.moving = this.weight('walk', easeInOut(gait.moving), 12, dt);
     gait.running = this.weight('run', easeInOut(gait.running), 9, dt);
-    this.gait.apply(this.target, gait);
+    const arms = walk.hasBoard ? this.gaitWithBoard : this.gaitWithoutBoard;
+    arms.apply(this.target, gait);
+    if (this.isHoldingCup) holdCup(this.target, sipAt(time) * (1 - gait.running));
     return { poseRate: STANDING_UP.firstRate + STANDING_UP.gain * settled * settled, balance: 0 };
   }
 
   private animateResting(time: number, posture: Posture): Motion {
     this.secondsOnFeet = 0;
     restPose(this.target, posture, time);
+    if (this.isHoldingCup) holdCup(this.target, sipAt(time));
     return { poseRate: 5, balance: 0 };
   }
 

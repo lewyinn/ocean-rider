@@ -16,7 +16,9 @@
 ## 3. Batasan project
 
 - Cuaca hanya 3 mode: `perfect` (waktu pas untuk surfing), `rain` (hujan), `storm` (hujan dan badai).
-- Pantai dibuat simpel dan indah seperti di Bali: pasir, pohon kelapa, bukit hijau. Jangan menambah objek yang tidak perlu.
+- Hanya ada 1 mode: open world bebas. Pemain bebas surfing, keliling pantai, dan berinteraksi. DILARANG menambah skor, misi, waktu, atau tugas.
+- Pantai dibuat hidup dan indah seperti di Bali: pasir, pohon kelapa, rumah, restoran, orang-orang, dan bukit sawah hijau. Jangan mengubahnya menjadi hutan.
+- Denah bangunan ditulis di `src/world/structurePlans.ts`. Model 3D, tabrakan, kursi, dan kamera memakai denah yang sama, jadi harus selalu cocok.
 - Bentuk ombak dihitung di dua tempat, `src/waves/WaveField.ts` (CPU) dan `src/ocean/oceanShaders.ts` (GPU). Keduanya harus selalu diubah bersamaan.
 - Setiap aset baru wajib berlisensi bebas pakai dan dicatat di `ASSETS.md`.
 

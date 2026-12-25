@@ -1,7 +1,8 @@
 import { Color, Vector3 } from 'three';
 import { lerp } from '../core/math';
 import { createRandom } from '../core/random';
-import { LIGHT_POLE_HEIGHT, SWING, type GroundPoint, type Prop, type PropKind } from './beachLayout';
+import { LIGHT_POLE_HEIGHT, NET, SWING, type Prop, type PropKind } from './beachLayout';
+import type { GroundPoint } from './places';
 import { gridGeometry, PropBuilder, rgb, type Triple } from './PropBuilder';
 
 type Random = () => number;
@@ -552,6 +553,25 @@ export function swingSeat(builder: PropBuilder): void {
   builder.box([0.68, 0.045, 0.27], [0, -length + 0.02, 0], 'wood', WARM_WOOD);
 }
 
+function volleyballNet(builder: PropBuilder): void {
+  const { halfWidth, height } = NET;
+  for (const x of [-halfWidth, halfWidth]) {
+    builder.beam([x, BURIED, 0], [x, height + 0.12, 0], 0.045, 'wood', WARM_WOOD, 10);
+    builder.beam([x, height, 0], [x * 1.22, 0, 0], 0.008, 'plain', ROPE, 4);
+  }
+  for (const y of [height, height - 0.9]) builder.box([2 * halfWidth, 0.06, 0.012], [0, y, 0], 'plain', CREAM);
+  for (let row = 1; row < 8; row++) {
+    const y = height - row * 0.112;
+    builder.beam([-halfWidth, y, 0], [halfWidth, y, 0], 0.008, 'plain', ROPE, 3);
+  }
+  for (let column = 1; column < 60; column++) {
+    const x = -halfWidth + (column / 60) * 2 * halfWidth;
+    builder.beam([x, height, 0], [x, height - 0.9, 0], 0.008, 'plain', ROPE, 3);
+  }
+  const line = { side: halfWidth - 0.2, end: 7 };
+  for (const x of [-line.side, line.side]) builder.box([0.05, 0.02, 2 * line.end], [x, 0.03, 0], 'plain', TEAL);
+}
+
 const BUILDERS: Record<PropKind, BuildProp> = {
   bar,
   umbrella,
@@ -566,6 +586,7 @@ const BUILDERS: Record<PropKind, BuildProp> = {
   torch,
   lightPole,
   swing: swingFrame,
+  volleyballNet,
 };
 
 export function buildProp(builder: PropBuilder, prop: Prop): void {

@@ -1,11 +1,12 @@
-import type { Posture } from '../world/beachLayout';
-import { BENCH, copyPose, LOUNGE, SUNBATHE, SWING_SEAT, type Pose } from './poses';
+import type { Posture } from '../world/places';
+import { AT_TABLE, BENCH, copyPose, LOUNGE, SUNBATHE, SWING_SEAT, type Pose } from './poses';
 
 const RESTING: Record<Posture, Pose> = {
   beanBag: LOUNGE,
   sunbed: SUNBATHE,
   log: BENCH,
   swing: SWING_SEAT,
+  chair: AT_TABLE,
 };
 
 export function restPose(target: Pose, posture: Posture, time: number): void {

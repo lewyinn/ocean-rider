@@ -14,6 +14,7 @@ const NUMBER_KEYS = [
   'leftShrug',
   'rightShrug',
   'handsFollowChest',
+  'holding',
   'palmFlat',
   'fingerCurl',
 ] as const;
@@ -53,6 +54,7 @@ export const STANCE: Pose = {
   leftShrug: 0,
   rightShrug: 0,
   handsFollowChest: 1,
+  holding: 0,
   palmFlat: 0,
   fingerCurl: 0.2,
   leftFoot: [0.02, DECK, 0.27, -1.0, 0],
@@ -230,6 +232,7 @@ export const PRONE: Pose = {
   leftShrug: 0,
   rightShrug: 0,
   handsFollowChest: 0,
+  holding: 0,
   palmFlat: 1,
   fingerCurl: 0.06,
   leftFoot: [0.1, 0.03, -1.18, 0.1, 2.7],
@@ -377,6 +380,7 @@ export const CARRY_BOARD: Pose = {
   leftShrug: 0,
   rightShrug: 0.2,
   handsFollowChest: 1,
+  holding: 0,
   palmFlat: 0,
   fingerCurl: 0.34,
   leftFoot: [0.11, 0, 0.04, 0.16, 0],
@@ -456,6 +460,23 @@ export const BENCH: Pose = {
   rightElbow: [-0.9, -0.3, -0.4],
   leftPalm: [-0.4, -0.9, 0],
   rightPalm: [0.4, -0.9, 0],
+};
+
+export const AT_TABLE: Pose = {
+  ...BENCH,
+  hipY: 0.55,
+  hipZ: -0.02,
+  hipPitch: 0.02,
+  spinePitch: 0.2,
+  headPitch: -0.1,
+  leftFoot: [0.13, 0, 0.42, 0.12, 0],
+  rightFoot: [-0.13, 0, 0.36, -0.12, 0],
+  leftHand: [0.19, 0.79, 0.38],
+  rightHand: [-0.17, 0.79, 0.36],
+  leftElbow: [0.8, -0.5, -0.3],
+  rightElbow: [-0.8, -0.5, -0.3],
+  leftPalm: [-0.5, -0.85, 0],
+  rightPalm: [0.5, -0.85, 0],
 };
 
 export const SWING_SEAT: Pose = {

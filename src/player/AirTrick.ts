@@ -7,6 +7,7 @@ export interface Landing {
   spin: number;
   grab: Grab | null;
   clean: boolean;
+  strength: number;
 }
 
 const SPIN_RATE = 9;

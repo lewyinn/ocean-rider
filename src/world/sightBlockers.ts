@@ -1,5 +1,7 @@
 import type { Vector3 } from 'three';
 import { BOULDERS, PALMS, PROPS, type PropKind } from './beachLayout';
+import { PLANS, type StructureKind } from './structurePlans';
+import { STRUCTURES } from './townLayout';
 
 interface Box {
   x: number;
@@ -18,6 +20,18 @@ interface Blocker extends Box {
 const NEARBY = 30;
 const LENS_MARGIN = 0.35;
 const PALM_TRUNK = { halfWidth: 0.24, halfHeight: 2 };
+const WALL_HEIGHT = 2.75;
+const ROOF_FILL = 0.8;
+const ROOFED: readonly StructureKind[] = [
+  'restaurant',
+  'beachClub',
+  'cafe',
+  'surfShop',
+  'gelateria',
+  'house',
+  'villa',
+  'cottage',
+];
 
 const BOXES: Partial<Record<PropKind, readonly Box[]>> = {
   bar: [
@@ -60,7 +74,34 @@ const BOULDER_BLOCKERS = BOULDERS.map(({ x, y, z, yaw, radius }) => {
   return placeBox({ x: 0, y: 0, z: 0, halfWidth, halfHeight, halfDepth: halfWidth }, x, y, z, yaw);
 });
 
-const BLOCKERS: readonly Blocker[] = [...PROP_BLOCKERS, ...TRUNK_BLOCKERS, ...BOULDER_BLOCKERS];
+function boxesOfBuilding(kind: StructureKind): Box[] {
+  const { halfDepth, halfWidth, height, walls } = PLANS[kind];
+  const wallTop = Math.min(height, WALL_HEIGHT);
+  const sides = walls.map(([x, z, wallHalfWidth, wallHalfDepth]) => {
+    return { x, y: wallTop / 2, z, halfWidth: wallHalfWidth, halfHeight: wallTop / 2, halfDepth: wallHalfDepth };
+  });
+  if (height < WALL_HEIGHT || !ROOFED.includes(kind)) return sides;
+  const halfHeight = ((height - WALL_HEIGHT) / 2) * ROOF_FILL;
+  const roof = { x: 0, y: WALL_HEIGHT + halfHeight, z: 0, halfWidth: halfWidth * ROOF_FILL, halfHeight };
+  return [...sides, { ...roof, halfDepth: halfDepth * ROOF_FILL }];
+}
+
+const BUILDING_BLOCKERS = STRUCTURES.flatMap(({ kind, x, y, yaw, z }) =>
+  boxesOfBuilding(kind).map((box) => placeBox(box, x, y, z, yaw)),
+);
+
+const columns = new Map<number, Blocker[]>();
+for (const blocker of [...PROP_BLOCKERS, ...TRUNK_BLOCKERS, ...BOULDER_BLOCKERS, ...BUILDING_BLOCKERS]) {
+  const column = Math.floor(blocker.x / NEARBY);
+  const blockers = columns.get(column) ?? [];
+  blockers.push(blocker);
+  columns.set(column, blockers);
+}
+
+function blockersNear(x: number): Blocker[] {
+  const column = Math.floor(x / NEARBY);
+  return [column - 1, column, column + 1].flatMap((near) => columns.get(near) ?? []);
+}
 
 function entryShare(blocker: Blocker, from: Vector3, to: Vector3): number {
   const { cos, sin } = blocker;
@@ -87,9 +128,8 @@ function entryShare(blocker: Blocker, from: Vector3, to: Vector3): number {
 
 export function distanceToBlocker(from: Vector3, to: Vector3): number {
   let share = Infinity;
-  for (const blocker of BLOCKERS) {
-    const isNearby = Math.abs(blocker.x - from.x) < NEARBY && Math.abs(blocker.z - from.z) < NEARBY;
-    if (isNearby) share = Math.min(share, entryShare(blocker, from, to));
+  for (const blocker of blockersNear(from.x)) {
+    if (Math.abs(blocker.z - from.z) < NEARBY) share = Math.min(share, entryShare(blocker, from, to));
   }
   return share === Infinity ? Infinity : share * from.distanceTo(to) - LENS_MARGIN;
 }

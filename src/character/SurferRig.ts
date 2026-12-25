@@ -12,7 +12,7 @@ import {
 } from 'three';
 import type { ShirtDesign, ShortsDesign } from '../core/gear';
 import { wrapAngle } from '../core/math';
-import type { ShirtMaterial } from './clothMaterial';
+import type { GarmentMaterial } from './clothMaterial';
 import type { Pose } from './poses';
 import { createShirtPrint } from './shirtPrint';
 import { createShortsTexture } from './shortsTexture';
@@ -46,7 +46,7 @@ interface ArmGoal {
 
 const SPINE = ['spine05', 'spine04', 'spine03', 'spine02', 'spine01'];
 const NECK = ['neck01', 'neck02', 'neck03', 'head'];
-const HEAD_MESHES = ['Hair', 'Eyelashes', 'Eyebrows', 'Eyes'];
+const HEAD_MESHES = ['Hair', 'HairEdges', 'Eyelashes', 'Eyebrows', 'Eyes'];
 const FORWARD = new Vector3(0, 0, 1);
 const IDENTITY = new Quaternion();
 
@@ -100,6 +100,7 @@ export class SurferRig {
   private readonly parentInverse = new Quaternion();
   private readonly twist = new Quaternion();
   private readonly matrix = new Matrix4();
+  private readonly grip = new Vector3();
 
   constructor(scene: Object3D) {
     this.group.add(scene);
@@ -153,9 +154,15 @@ export class SurferRig {
 
   dress(shorts: ShortsDesign, shirt: ShirtDesign | null): void {
     this.disposeClothPrints();
-    this.shortsMaterial.map = createShortsTexture(shorts);
-    this.shirtMaterial.print.value = shirt && createShirtPrint(shirt);
-    this.meshNamed('Shirt').visible = shirt !== null;
+    this.garment('Shorts').print.value = createShortsTexture(shorts);
+    this.garment('Tee').print.value = shirt && createShirtPrint(shirt);
+    this.meshNamed('Tee').visible = shirt !== null;
+    this.meshNamed('Chest').visible = shirt === null;
+  }
+
+  holdInLeftHand(object: Object3D): void {
+    const thumb = this.positionOf('finger1_3_L', this.grip);
+    this.positionOf('finger3_2_L', object.position).lerp(thumb, 0.5);
   }
 
   dispose(): void {
@@ -166,17 +173,13 @@ export class SurferRig {
     }
   }
 
-  private get shortsMaterial(): MeshStandardMaterial {
-    return this.meshNamed('Boardshorts').material as MeshStandardMaterial;
-  }
-
-  private get shirtMaterial(): ShirtMaterial {
-    return this.meshNamed('Shirt').material as ShirtMaterial;
+  private garment(name: string): GarmentMaterial {
+    return this.meshNamed(name).material as GarmentMaterial;
   }
 
   private disposeClothPrints(): void {
-    this.shortsMaterial.map?.dispose();
-    this.shirtMaterial.print.value?.dispose();
+    this.garment('Shorts').print.value?.dispose();
+    this.garment('Tee').print.value?.dispose();
   }
 
   private collect(scene: Object3D): void {
@@ -321,7 +324,7 @@ export class SurferRig {
   private applyArm(side: Side, pose: Pose, goal: ArmGoal): void {
     const chest = this.rotationOf('spine01');
     const chestOrigin = this.positionOf('spine01', new Vector3());
-    const follow = pose.handsFollowChest;
+    const follow = side === 'L' ? Math.max(pose.handsFollowChest, pose.holding) : pose.handsFollowChest;
     const target = new Vector3().fromArray(goal.hand);
     target.lerp(target.clone().applyQuaternion(chest).add(chestOrigin), follow);
     const elbow = this.followChest(goal.elbow, chest, follow);

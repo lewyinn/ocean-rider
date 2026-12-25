@@ -1,5 +1,7 @@
 import { createRandom } from '../core/random';
+import { placeLocally, type GroundPoint, type Posture, type Seat, type Solid, type StandingPlace } from './places';
 import { COAST_REACH, floorHeight, noise, shoreline } from './terrainShape';
+import { isBuiltOn, isOnPavement, TOWN_SEATS } from './townLayout';
 
 export type PropKind =
   | 'bar'
@@ -14,25 +16,13 @@ export type PropKind =
   | 'penjor'
   | 'torch'
   | 'lightPole'
-  | 'swing';
+  | 'swing'
+  | 'volleyballNet';
 
-export type Posture = 'beanBag' | 'sunbed' | 'log' | 'swing';
-
-export interface GroundPoint {
-  x: number;
-  y: number;
-  z: number;
-}
-
-export interface Prop extends GroundPoint {
+export interface Prop extends StandingPlace {
   kind: PropKind;
-  yaw: number;
   variation: number;
   hasGuest: boolean;
-}
-
-interface StandingPlace extends GroundPoint {
-  yaw: number;
 }
 
 export interface Spot {
@@ -42,26 +32,12 @@ export interface Spot {
   lightChains: GroundPoint[][];
 }
 
-export interface Seat extends GroundPoint {
-  yaw: number;
-  posture: Posture;
-  hasGuest: boolean;
-}
-
-export interface Solid {
-  x: number;
-  z: number;
-  radius: number;
-}
-
-interface Boulder extends GroundPoint {
-  yaw: number;
+interface Boulder extends StandingPlace {
   radius: number;
   variation: number;
 }
 
-export interface Palm extends GroundPoint {
-  yaw: number;
+export interface Palm extends StandingPlace {
   scale: number;
   variation: number;
 }
@@ -78,15 +54,22 @@ interface SpotPlan {
 
 export const SWING = { beam: 3.3, seat: 0.5, halfWidth: 1.5, angle: 0.15, seconds: 3.4 };
 export const LIGHT_POLE_HEIGHT = 3.3;
+export const NET = { height: 2.35, halfWidth: 4.2 };
 
 const TO_SEA = Math.PI;
 const PALM_COUNT = 900;
 const PALM_SPREAD = 2 * COAST_REACH + 100;
-const PALM_ATTEMPTS = 4;
-const PALM_MIN_HEIGHT = 2.9;
+const PALM_ATTEMPTS = 5;
+const PALM_MIN_HEIGHT = 2.6;
 const PALM_TRUNK_RADIUS = 0.32;
-const SPOT_CLEARING = { along: 9, inland: 56 };
-const BOULDER_GROUP = { gap: 82, jitter: 26, largest: 6, spread: 5.5, clearOfSpots: 48 };
+const PALM_ROOM = { building: 0.7, pavement: 0.6 };
+const PALM_BANDS = [
+  { share: 0.34, from: 51, depth: 7.5 },
+  { share: 0.54, from: 77, depth: 62 },
+  { share: 0.12, from: 140, depth: 90 },
+];
+const SPOT_CLEARING = { along: 11, inland: 60 };
+const BOULDER_GROUP = { gap: 118, jitter: 40, largest: 5, spread: 4.5, clearOfSpots: 48 };
 const BOULDER_SINK = 0.24;
 
 const VILLAGE: SpotPlan = {
@@ -128,6 +111,10 @@ const VILLAGE: SpotPlan = {
     ['jukung', 23, 25, TO_SEA - 0.35],
     ['jukung', 29.5, 27, TO_SEA - 0.2],
     ['swing', 38, -4.5, TO_SEA],
+    ['volleyballNet', -41, 30, Math.PI / 2],
+    ['umbrella', 41.4, 24.4],
+    ['sunbed', 40.1, 23, TO_SEA, 'guest'],
+    ['sunbed', 42.7, 23, TO_SEA, 'guest'],
   ],
   lightChains: [
     [
@@ -161,6 +148,7 @@ const CAMP: SpotPlan = {
     ['torch', -4.5, 34.5],
     ['torch', 4.5, 34.5],
     ['jukung', -15, 25, TO_SEA + 0.3],
+    ['volleyballNet', 27, 30, Math.PI / 2],
   ],
   lightChains: [],
   standing: [],
@@ -198,6 +186,60 @@ const LOUNGE_BEACH: SpotPlan = {
     [-9.7, 27.3, -TO_SEA / 2 - 0.25],
   ],
 };
+
+const NOOK_PLANS: readonly SpotPlan[] = [
+  {
+    props: [
+      ['umbrella', 0, 29.4],
+      ['sunbed', -1.3, 28, TO_SEA, 'guest'],
+      ['sunbed', 1.3, 28, TO_SEA, 'guest'],
+      ['table', 0, 27.8],
+      ['umbrella', 6.2, 31.4],
+      ['sunbed', 4.9, 30, TO_SEA],
+      ['sunbed', 7.5, 30, TO_SEA, 'guest'],
+      ['table', 6.2, 29.8],
+    ],
+    lightChains: [],
+    standing: [],
+  },
+  {
+    props: [
+      ['jukung', -3, 26, TO_SEA + 0.2],
+      ['jukung', 3.4, 27.5, TO_SEA - 0.15],
+      ['rack', 10, 37, TO_SEA],
+    ],
+    lightChains: [],
+    standing: [
+      [0.2, 31.2, TO_SEA / 2 + 0.2],
+      [1.3, 31, -TO_SEA / 2 - 0.2],
+    ],
+  },
+  {
+    props: [
+      ['umbrella', 0, 33.4],
+      ['beanBag', -1.2, 32, TO_SEA - 0.1, 'guest'],
+      ['beanBag', 1.3, 32, TO_SEA + 0.12, 'guest'],
+      ['table', 0.05, 31.7],
+      ['beanBag', -4.4, 34, TO_SEA + 0.3, 'guest'],
+      ['torch', -3, 30],
+      ['torch', 3.4, 30],
+    ],
+    lightChains: [],
+    standing: [],
+  },
+  {
+    props: [
+      ['volleyballNet', 0, 29, Math.PI / 2],
+      ['umbrella', 9.4, 25.4],
+      ['sunbed', 8.1, 24, TO_SEA, 'guest'],
+      ['sunbed', 10.7, 24, TO_SEA],
+      ['log', -8.4, 32, Math.PI / 2, 'guest'],
+    ],
+    lightChains: [],
+    standing: [],
+  },
+];
+const NOOK = { gap: 48, jitter: 10, clearOfSpots: 66, room: 20, end: COAST_REACH - 60 };
 
 const COAST: readonly (readonly [x: number, plan: SpotPlan])[] = [
   [-2050, LOUNGE_BEACH],
@@ -260,6 +302,10 @@ const SOLID_SHAPES: Partial<Record<PropKind, readonly (readonly [x: number, z: n
     [-SWING.halfWidth, 0, 0.16],
     [SWING.halfWidth, 0, 0.16],
   ],
+  volleyballNet: [
+    [-NET.halfWidth, 0, 0.12],
+    [NET.halfWidth, 0, 0.12],
+  ],
 };
 
 const POSTURES: Partial<Record<PropKind, Posture>> = {
@@ -295,8 +341,22 @@ function isNearSpot(x: number, distance: number): boolean {
   return COAST.some(([centre]) => Math.abs(x - centre) < distance);
 }
 
+function placeNooks(): [x: number, plan: SpotPlan][] {
+  const random = createRandom(141);
+  const nooks: [number, SpotPlan][] = [];
+  for (let x = -NOOK.end; x < NOOK.end; x += NOOK.gap) {
+    const centre = x + random() * NOOK.jitter;
+    const plan = NOOK_PLANS[nooks.length % NOOK_PLANS.length];
+    if (!isNearSpot(centre, NOOK.clearOfSpots)) nooks.push([centre, plan]);
+  }
+  return nooks;
+}
+
+const NOOKS = placeNooks();
+const GATHERINGS = [...COAST, ...NOOKS];
+
 function placeBoulderGroup(centre: number, random: () => number): Boulder[] {
-  const inland = random() < 0.4 ? 18.5 + random() * 10 : 46 + random() * 16;
+  const inland = random() < 0.4 ? 18.5 + random() * 10 : 43 + random() * 10;
   const count = 2 + Math.floor(random() * (BOULDER_GROUP.largest - 1));
   return Array.from({ length: count }, (_, index) => {
     const radius = index === 0 ? 1 + random() * 0.7 : 0.28 + random() * 0.6;
@@ -312,7 +372,9 @@ function placeBoulders(): Boulder[] {
   const boulders: Boulder[] = [];
   for (let x = -COAST_REACH; x < COAST_REACH; x += BOULDER_GROUP.gap) {
     const centre = x + random() * BOULDER_GROUP.jitter;
-    if (!isNearSpot(centre, BOULDER_GROUP.clearOfSpots)) boulders.push(...placeBoulderGroup(centre, random));
+    const isByNook = NOOKS.some(([nook]) => Math.abs(nook - centre) < NOOK.room);
+    if (isByNook || isNearSpot(centre, BOULDER_GROUP.clearOfSpots)) continue;
+    boulders.push(...placeBoulderGroup(centre, random));
   }
   return boulders;
 }
@@ -321,15 +383,29 @@ export function isInsideSpot(x: number, inland: number): boolean {
   return inland < SPOT_CLEARING.inland && isNearSpot(x, SPOT_CLEARING.along);
 }
 
+function randomPalmInland(random: () => number): number {
+  let share = random();
+  for (const { depth, from, share: bandShare } of PALM_BANDS) {
+    if (share < bandShare) return from + random() * depth;
+    share -= bandShare;
+  }
+  return PALM_BANDS[0].from;
+}
+
+function hasRoomForPalm(x: number, inland: number, z: number): boolean {
+  if (isInsideSpot(x, inland) || isOnPavement(x, inland, PALM_ROOM.pavement)) return false;
+  return !isBuiltOn(x, z, PALM_ROOM.building);
+}
+
 function placePalms(): Palm[] {
   const random = createRandom(23);
   const palms: Palm[] = [];
   for (let i = 0; i < PALM_COUNT * PALM_ATTEMPTS && palms.length < PALM_COUNT; i++) {
     const x = (random() - 0.5) * PALM_SPREAD;
-    const inland = 52 + Math.pow(random(), 1.8) * 130;
+    const inland = randomPalmInland(random);
     const ground = groundAt(x, inland);
-    const isGrove = noise(x * 0.018, ground.z * 0.018 + 9) > 0.36;
-    if (ground.y > PALM_MIN_HEIGHT && isGrove && !isInsideSpot(x, inland)) {
+    const isGrove = noise(x * 0.03, ground.z * 0.03 + 9) > 0.36;
+    if (ground.y > PALM_MIN_HEIGHT && isGrove && hasRoomForPalm(x, inland, ground.z)) {
       palms.push({
         ...ground,
         yaw: Math.PI * 0.5 + (random() - 0.5) * 2.4,
@@ -342,18 +418,12 @@ function placePalms(): Palm[] {
 }
 
 function solidsOf(prop: Prop): Solid[] {
-  const cos = Math.cos(prop.yaw);
-  const sin = Math.sin(prop.yaw);
-  return (SOLID_SHAPES[prop.kind] ?? []).map(([x, z, radius]) => ({
-    x: prop.x + x * cos + z * sin,
-    z: prop.z - x * sin + z * cos,
-    radius,
-  }));
+  return (SOLID_SHAPES[prop.kind] ?? []).map(([x, z, radius]) => ({ ...placeLocally(prop, x, z), radius }));
 }
 
 function buildSpots(): Spot[] {
   const random = createRandom(77);
-  return COAST.map(([centre, plan]) => buildSpot(centre, plan, random));
+  return GATHERINGS.map(([centre, plan]) => buildSpot(centre, plan, random));
 }
 
 export const SPOTS: readonly Spot[] = buildSpots();
@@ -363,13 +433,15 @@ export const BOULDERS: readonly Boulder[] = placeBoulders();
 export const PROPS: readonly Prop[] = SPOTS.flatMap((spot) => spot.props);
 export const BOATS: readonly GroundPoint[] = PROPS.filter((prop) => prop.kind === 'jukung');
 
-export const SEATS: readonly Seat[] = PROPS.flatMap((prop) => {
+const BEACH_SEATS: readonly Seat[] = PROPS.flatMap((prop) => {
   const posture = POSTURES[prop.kind];
   const { hasGuest, x, y, yaw, z } = prop;
   return posture ? [{ x, y, z, yaw, posture, hasGuest }] : [];
 });
 
-export const STANDING_PLACES: readonly StandingPlace[] = COAST.flatMap(([centre, plan]) =>
+export const SEATS: readonly Seat[] = [...BEACH_SEATS, ...TOWN_SEATS];
+
+export const STANDING_PLACES: readonly StandingPlace[] = GATHERINGS.flatMap(([centre, plan]) =>
   plan.standing.map(([along, inland, yaw]) => ({ ...groundAt(centre + along, inland), yaw })),
 );
 

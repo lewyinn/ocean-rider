@@ -2,7 +2,6 @@ import { Vector3 } from 'three';
 import { approach, clamp } from '../core/math';
 import { BoardPhysics, neutralInput, type BoardInput } from '../physics/BoardPhysics';
 import { WaveField, type Wave } from '../waves/WaveField';
-import type { GroundPoint } from '../world/beachLayout';
 import { AirTrick, type Grab, type Landing } from './AirTrick';
 import { BeachWalk, stillWaterDepth, type Footfall } from './BeachWalk';
 import { BoatTrip } from './BoatTrip';
@@ -84,17 +83,14 @@ export const noIntent = (): Intent => ({
   grab: null,
 });
 
-export type SplashKind = 'paddle' | 'launch' | 'land' | 'turn';
+export type SplashKind = 'paddle' | 'launch' | 'turn';
 
 export interface PlayerEvents {
   state(from: PlayerState, to: PlayerState): void;
   wipeout(reason: string, energy: number): void;
-  rideStart(waveHeight: number): void;
-  rideEnd(completed: boolean): void;
   landing(landing: Landing): void;
   splash(strength: number, kind: SplashKind): void;
   footstep(footfall: Footfall): void;
-  boarding(boat: GroundPoint): void;
   hint(text: string): void;
 }
 
@@ -121,7 +117,6 @@ export class PlayerController {
   onLip = false;
   canStand = false;
   maneuverPose: 'cutback' | 'snap' | null = null;
-  rideTime = 0;
   lookBack = 0;
   difficulty = 1;
   readonly stamina = new Stamina();
@@ -163,7 +158,6 @@ export class PlayerController {
   }
 
   reset(x: number, z: number): void {
-    if (this.isRiding) this.ev.rideEnd(false);
     this.board.setMode('prone');
     this.board.place(x, z, 0);
     Object.assign(this.input, neutralInput());
@@ -182,6 +176,11 @@ export class PlayerController {
       this.ev.state(from, 'READY');
     }
     this.go('PADDLING');
+  }
+
+  standOnBeach(x: number, z: number, heading: number): void {
+    this.reset(x, z);
+    this.startWalking(this.tmp.set(x, 0, z), heading);
   }
 
   incoming(): IncomingWave | null {
@@ -238,6 +237,7 @@ export class PlayerController {
 
   setSail(x: number): void {
     this.walk.seat = null;
+    this.walk.hasBoard = true;
     this.boat.setSail(x, this.waves);
     this.board.carry(this.boat.position, this.boat.rotation);
     this.go('BOATING');
@@ -245,7 +245,6 @@ export class PlayerController {
 
   wipeout(reason: string, energy: number): void {
     if (this.state === 'WIPEOUT' || this.state === 'SWIMMING') return;
-    const wasRiding = this.isRiding;
     const v = this.board.velocity;
     const kick = this.tmp.set(v.x * 0.15 + (Math.random() - 0.5) * 2, 1.6 * energy, 1.2 * energy).clone();
     this.board.eject(kick, SECONDS_UNDER_WATER * energy);
@@ -253,7 +252,6 @@ export class PlayerController {
     this.balance = 0;
     this.go('WIPEOUT');
     this.ev.wipeout(reason, energy);
-    if (wasRiding) this.ev.rideEnd(false);
   }
 
   private go(to: PlayerState): void {
@@ -348,16 +346,13 @@ export class PlayerController {
     this.standHintCooldown -= dt;
     if (walk.seat) return;
     if (Math.floor(walk.stride * 2) !== stepsTaken) this.ev.footstep(walk.footfall);
-    const seat = it.snap ? walk.nearbySeat() : null;
-    const boat = it.snap ? this.boat.nearbyBoat(walk.position) : null;
-    if (seat) walk.sit(seat);
-    else if (boat) this.ev.boarding(boat);
-    else if (this.wantsToLaunch(it)) this.launchFromBeach();
+    if (this.wantsToLaunch(it)) this.launchFromBeach();
     else if (it.space) this.hint('Run into the sea to jump on your board');
   }
 
   private wantsToLaunch(it: Intent): boolean {
     const { walk } = this;
+    if (!walk.hasBoard) return false;
     if (walk.waterDepth > WADING.afloat) return true;
     if (!walk.isFacingSea) return false;
     const isRunningIn = walk.speed > WADING.runningSpeed && walk.waterDepth > WADING.runningDepth;
@@ -392,8 +387,8 @@ export class PlayerController {
   private updateStandUpRequest(dt: number, it: Intent, wave: Wave | null): void {
     if (it.space) this.standUpRequestLeft = STAND_UP_MEMORY_SECONDS;
     if (this.standUpRequestLeft <= 0) return;
-    if (wave && this.canStand) {
-      this.standUp(wave);
+    if (this.canStand) {
+      this.standUp();
       return;
     }
     this.standUpRequestLeft -= dt;
@@ -418,16 +413,14 @@ export class PlayerController {
     }
   }
 
-  private standUp(wave: Wave): void {
+  private standUp(): void {
     this.popup = 0;
     this.balance = 0.9;
-    this.rideTime = 0;
     this.lostTime = 0;
     this.standUpRequestLeft = 0;
     this.board.setMode('stand');
     this.waves.riding = true;
     this.go('POPUP');
-    this.ev.rideStart(WaveField.heightAt(wave, this.board.position.x));
   }
 
   private hintAboutStandingUp(wave: Wave | null): void {
@@ -454,14 +447,12 @@ export class PlayerController {
     input.crouch = 0.4;
     input.steer = ease(dt, input.steer, it.steer * 0.35, 5);
     input.trim = ease(dt, input.trim, 0, 6);
-    this.rideTime += dt;
     if (this.popup >= 1) this.go('RIDING');
     this.checkFall(dt, wave);
   }
 
   private stepStanding(dt: number, it: Intent, wave: Wave | null): void {
     const { input } = this;
-    this.rideTime += dt;
     this.maneuverCooldown -= dt;
     this.tryStartManeuver(it);
     const steer = this.advanceManeuver(dt, it.steer);
@@ -560,8 +551,8 @@ export class PlayerController {
     const secondsSinceJump = this.waves.time - this.lastJumpTime;
     const isBigJump = air > BIG_AIR_SECONDS && secondsSinceJump < air + TAKEOFF_SECONDS;
     if (isRealJump) {
-      this.ev.landing({ air, spin: trick.spin, grab: trick.completedGrab, clean: isClean });
-      this.ev.splash(Math.min(2.2, 0.4 + tel.impact * 0.18), 'land');
+      const strength = Math.min(2.2, 0.4 + tel.impact * 0.18);
+      this.ev.landing({ air, spin: trick.spin, grab: trick.completedGrab, clean: isClean, strength });
     }
     if (trick.grab) this.loseBalance(0.2);
     trick.reset();
@@ -685,7 +676,6 @@ export class PlayerController {
     this.lostTime = isRideOver ? this.lostTime + dt : Math.max(0, this.lostTime - dt * 2);
     const isAshore = this.isAshore();
     if (this.lostTime <= 1.6 && !isAshore) return;
-    this.ev.rideEnd(true);
     this.clearRideState();
     if (isAshore) {
       this.startWalking(position, this.headingOfBoard(), tel.speed);

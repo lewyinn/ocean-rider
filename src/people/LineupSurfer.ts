@@ -17,8 +17,8 @@ import { createRandom } from '../core/random';
 import type { WakeHull } from '../effects/Wake';
 import { LINEUP_Z, SurfaceSample, WaveField, type Wave } from '../waves/WaveField';
 import { COAST_REACH } from '../world/terrainShape';
-import { randomLook } from './looks';
-import type { Look, Role, Surroundings } from './Role';
+import { randomLook, type Look } from './looks';
+import type { FigureKind, Role, Surroundings } from './Role';
 
 type Phase = 'waiting' | 'paddling' | 'riding' | 'returning';
 
@@ -106,6 +106,10 @@ export class LineupSurfer implements Role {
 
   get isBusy(): boolean {
     return this.phase !== 'waiting';
+  }
+
+  get figure(): FigureKind {
+    return this.standing > 0.5 ? 'surfing' : 'onBoard';
   }
 
   get wake(): WakeHull | null {

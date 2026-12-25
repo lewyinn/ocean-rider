@@ -1,6 +1,8 @@
 import type { Vector3 } from 'three';
-import { PROPS, type GroundPoint, type PropKind } from '../world/beachLayout';
+import { PROPS } from '../world/beachLayout';
 import { fireStrength } from '../world/flames';
+import type { GroundPoint } from '../world/places';
+import { EATERIES } from '../world/townLayout';
 import { campfire, rainfall, SAMPLE_RATE, sandStep, warungMusic } from './synthesis';
 
 interface PlacedSound {
@@ -31,7 +33,9 @@ const FADE_SECONDS = 0.6;
 const REACH = { fire: 3, music: 5 };
 const ROLLOFF = 1.7;
 
-const placesOf = (kind: PropKind) => PROPS.filter((prop) => prop.kind === kind);
+const CAMPFIRES = PROPS.filter(({ kind }) => kind === 'campfire');
+const BARS = PROPS.filter(({ kind }) => kind === 'bar');
+const RESTAURANTS = EATERIES.filter(({ tables }) => tables.length > 0).map(({ keeper }) => keeper);
 
 function createBuffer(context: AudioContext, samples: Float32Array<ArrayBuffer>): AudioBuffer {
   const buffer = context.createBuffer(1, samples.length, SAMPLE_RATE);
@@ -50,14 +54,20 @@ function startLoop(context: AudioContext, samples: Float32Array<ArrayBuffer>): G
   return gain;
 }
 
-function placeSound(gain: GainNode, bus: GainNode, kind: PropKind, height: number, reach: number): PlacedSound {
+function placeSound(
+  gain: GainNode,
+  bus: GainNode,
+  places: readonly GroundPoint[],
+  height: number,
+  reach: number,
+): PlacedSound {
   const panner = gain.context.createPanner();
   panner.panningModel = 'HRTF';
   panner.distanceModel = 'inverse';
   panner.refDistance = reach;
   panner.rolloffFactor = ROLLOFF;
   gain.connect(panner).connect(bus);
-  return { places: placesOf(kind), height, gain, panner };
+  return { places, height, gain, panner };
 }
 
 function nearestPlace(places: readonly GroundPoint[], { x, z }: Vector3): GroundPoint {
@@ -75,8 +85,8 @@ export class CoastSounds {
       context,
       effects,
       steps: Array.from({ length: STEP_VARIATIONS }, (_, index) => createBuffer(context, sandStep(index + 1))),
-      fire: placeSound(startLoop(context, campfire()), ambience, 'campfire', 0.3, REACH.fire),
-      music: placeSound(startLoop(context, warungMusic()), ambience, 'bar', 2.2, REACH.music),
+      fire: placeSound(startLoop(context, campfire()), ambience, CAMPFIRES, 0.3, REACH.fire),
+      music: placeSound(startLoop(context, warungMusic()), ambience, [...BARS, ...RESTAURANTS], 2.2, REACH.music),
       rain,
     };
   }

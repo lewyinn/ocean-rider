@@ -1,12 +1,11 @@
-type AppState = 'loading' | 'menu' | 'playing' | 'paused' | 'results';
+type AppState = 'loading' | 'menu' | 'playing' | 'paused';
 type StateListener = (to: AppState, from: AppState) => void;
 
 const ALLOWED_TRANSITIONS: Record<AppState, AppState[]> = {
   loading: ['menu'],
   menu: ['playing'],
-  playing: ['paused', 'results', 'menu'],
+  playing: ['paused'],
   paused: ['playing', 'menu'],
-  results: ['playing', 'menu'],
 };
 
 export class GameStateManager {
@@ -17,14 +16,13 @@ export class GameStateManager {
     this.listeners.push(listener);
   }
 
-  to(next: AppState): boolean {
+  to(next: AppState): void {
     const from = this.current;
-    if (!ALLOWED_TRANSITIONS[from].includes(next)) return false;
+    if (!ALLOWED_TRANSITIONS[from].includes(next)) return;
     this.current = next;
     for (const listener of this.listeners) {
       listener(next, from);
     }
-    return true;
   }
 
   is(...states: AppState[]): boolean {

@@ -15,6 +15,7 @@ import { lerp } from '../core/math';
 import { createRandom } from '../core/random';
 import { isInsideSpot } from './beachLayout';
 import { COAST_REACH, floorHeight, noise, shoreline } from './terrainShape';
+import { isBuiltOn } from './townLayout';
 
 interface Tuft {
   positions: number[];
@@ -37,7 +38,7 @@ const BLADE_SECTIONS = [
   { rise: 0.55, share: 0.5 },
 ];
 const BLADE_TRIANGLES = [0, 1, 2, 1, 3, 2, 2, 3, 4];
-const INLAND = { from: 47, depth: 58, towardSea: 2.8 };
+const INLAND = { from: 47, depth: 12, towardSea: 0.85 };
 const GROWS_ABOVE = 2.6;
 const BARE_PATCHES = 0.46;
 const FURTHEST_VIEW = 260;
@@ -151,7 +152,8 @@ export class BeachGrass {
       const scale = 0.55 + random() * 0.75;
       const z = shoreline(x) + inland;
       const density = noise(x * 0.24 + 7, z * 0.24);
-      const isBare = density < BARE_PATCHES || Math.abs(x) > COAST_REACH || isInsideSpot(x, inland);
+      const isTaken = isInsideSpot(x, inland) || isBuiltOn(x, z, 0.3);
+      const isBare = density < BARE_PATCHES || Math.abs(x) > COAST_REACH || isTaken;
       if (isBare) continue;
       const y = floorHeight(x, z);
       if (y < GROWS_ABOVE) continue;

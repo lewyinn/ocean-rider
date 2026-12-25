@@ -22,7 +22,14 @@ const NEAR_ROWS = 0.42;
 const SEABED_LIMIT = -1.6;
 const TERRAIN_RENDER_ORDER = 0.5;
 
+const VERTEX_COMMON = `#include <common>
+attribute float aInland;
+varying float vInland;
+varying vec3 vWp;
+varying vec3 vWn;`;
+
 const FRAGMENT_COMMON = `#include <common>
+varying float vInland;
 varying vec3 vWp;
 varying vec3 vWn;
 uniform float uSwashTime;
@@ -42,6 +49,19 @@ vec3 untiled(sampler2D map, vec2 p, float scale) {
 
 float grassNoise(vec2 p) {
   return texture2D(tGrass, p).g;
+}
+
+float scatter(vec2 cell) {
+  return fract(sin(dot(cell, vec2(12.71, 31.17))) * 4375.85);
+}
+
+float patches(vec2 p) {
+  vec2 cell = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float near = mix(scatter(cell), scatter(cell + vec2(1.0, 0.0)), f.x);
+  float far = mix(scatter(cell + vec2(0.0, 1.0)), scatter(cell + vec2(1.0, 1.0)), f.x);
+  return mix(near, far, f.y);
 }`;
 
 const FRAGMENT_COLOR = `
@@ -49,17 +69,24 @@ float variation = grassNoise(vWp.xz * 0.013) - 0.25 + (grassNoise(vWp.xz * 0.003
 float wave = sin(uSwashTime * 0.55 + vWp.x * 0.011) + 0.45 * sin(uSwashTime * 0.93 + vWp.x * 0.027 + 1.3);
 gWet = smoothstep(0.95, 0.42, vWp.y - 0.156 * wave + variation * 0.25);
 gWet = max(gWet, uRain * clamp(0.62 + variation * 1.1, 0.0, 1.0));
-gGrass = smoothstep(3.7, 4.7, vWp.y + variation * 3.0);
+gGrass = smoothstep(66.0, 71.0, vInland + variation * 14.0);
 
 vec3 dry = untiled(tSand, vWp.xz, 0.21) * vec3(1.26, 1.16, 1.0);
 vec3 wet = untiled(tWet, vWp.xz, 0.24) * vec3(0.98, 0.92, 0.84);
 vec3 meadow = untiled(tGrass, vWp.xz, 0.055) * vec3(0.66, 0.96, 0.42);
 
-float canopy = 0.4 * grassNoise(vWp.xz * 0.0053);
-canopy += 0.35 * grassNoise(vWp.xz * 0.021);
-canopy += 0.25 * grassNoise(vWp.xz * 0.077);
+float canopy = 0.2 * patches(vWp.xz * 0.0083);
+canopy += 0.13 * patches(vWp.xz * 0.037 + 5.0);
+canopy += 0.2 * grassNoise(vWp.xz * 0.077);
 vec3 forest = mix(vec3(0.026, 0.042, 0.014), vec3(0.07, 0.105, 0.032), smoothstep(0.1, 0.34, canopy));
-meadow = mix(meadow, forest, smoothstep(8.0, 20.0, vWp.y + variation * 4.0));
+vec3 hillside = mix(vec3(0.045, 0.085, 0.018), vec3(0.15, 0.2, 0.05), smoothstep(0.08, 0.36, canopy));
+float level = vWp.y * 0.24 + patches(vWp.xz * 0.02) * 0.7;
+float ledge = smoothstep(0.24, 0.06, abs(fract(level) - 0.5)) * (1.0 - smoothstep(0.3, 0.9, fwidth(level)));
+float paddies = smoothstep(0.42, 0.5, patches(vWp.xz * 0.0047 + 2.0)) * smoothstep(6.0, 9.0, vWp.y);
+vec3 paddy = mix(vec3(0.2, 0.27, 0.06), vec3(0.09, 0.19, 0.04), scatter(vec2(floor(level), 3.0)));
+hillside = mix(hillside, mix(paddy, vec3(0.03, 0.045, 0.014), ledge * 0.85), paddies);
+hillside = mix(hillside, forest, smoothstep(70.0, 170.0, vWp.y + variation * 40.0));
+meadow = mix(meadow, hillside, smoothstep(5.5, 13.0, vWp.y + variation * 4.0));
 
 float gullies = grassNoise(vec2(vWp.x * 0.019, vWp.y * 0.004)) + canopy;
 vec3 rock = mix(vec3(0.026, 0.026, 0.022), vec3(0.085, 0.08, 0.062), gullies * 1.4);
@@ -71,7 +98,7 @@ gWet *= 1.0 - gGrass;`;
 const FRAGMENT_NORMAL = `{
   vec3 tangentNormal = mix(texture2D(nSand, vWp.xz * 0.21).xyz, texture2D(nWet, vWp.xz * 0.24).xyz, gWet);
   tangentNormal = mix(tangentNormal, texture2D(nGrass, vWp.xz * 0.055).xyz, gGrass) * 2.0 - 1.0;
-  tangentNormal.xy *= mix(0.8, 0.25, gWet);
+  tangentNormal.xy *= mix(0.8, 0.25, gWet) * (1.0 - gGrass * smoothstep(50.0, 260.0, length(vViewPosition)));
   float upright = vWn.y * max(tangentNormal.z, 0.2);
   vec3 worldNormal = normalize(vec3(vWn.x + tangentNormal.x, upright, vWn.z - tangentNormal.y));
   normal = normalize((viewMatrix * vec4(worldNormal, 0.0)).xyz);
@@ -94,10 +121,11 @@ function createMaterial(textures: TerrainTextures, weather: TerrainWeather): Mes
       nGrass: { value: textures.grassNormal },
     });
     shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vWp;\nvarying vec3 vWn;')
+      .replace('#include <common>', VERTEX_COMMON)
       .replace(
         '#include <worldpos_vertex>',
         `#include <worldpos_vertex>
+        vInland = aInland;
         vWp = (modelMatrix * vec4(transformed, 1.0)).xyz;
         vWn = normalize(mat3(modelMatrix) * objectNormal);`,
       );
@@ -168,6 +196,12 @@ function createUvs(positions: Float32Array): Float32Array<ArrayBuffer> {
   return uvs;
 }
 
+function createInland(positions: Float32Array): Float32Array<ArrayBuffer> {
+  return new Float32Array(positions.length / 3).map((_, i) => {
+    return positions[i * 3 + 2] - shoreline(positions[i * 3]);
+  });
+}
+
 export function createTerrain(textures: TerrainTextures, weather: TerrainWeather): { land: Mesh; seabed: Mesh } {
   const material = createMaterial(textures, weather);
   const positions = createPositions();
@@ -175,12 +209,13 @@ export function createTerrain(textures: TerrainTextures, weather: TerrainWeather
   const surface = new BufferGeometry();
   surface.setAttribute('position', new BufferAttribute(positions, 3));
   surface.setAttribute('uv', new BufferAttribute(createUvs(positions), 2));
+  surface.setAttribute('aInland', new BufferAttribute(createInland(positions), 1));
   surface.setIndex([...triangles.land.values(), ...triangles.seabed.values()]);
   surface.computeVertexNormals();
 
   const createMesh = (indices: number[]) => {
     const geometry = new BufferGeometry();
-    for (const name of ['position', 'uv', 'normal']) {
+    for (const name of ['position', 'uv', 'normal', 'aInland']) {
       geometry.setAttribute(name, surface.getAttribute(name));
     }
     geometry.setIndex(indices);

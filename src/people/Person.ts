@@ -1,19 +1,20 @@
-import { MeshStandardMaterial, Quaternion, SkinnedMesh, type CanvasTexture, type Group, type Object3D } from 'three';
-import { clone } from 'three/addons/utils/SkeletonUtils.js';
+import { MeshStandardMaterial, Quaternion, SkinnedMesh, type CanvasTexture, type Group } from 'three';
+import { GarmentMaterial } from '../character/clothMaterial';
+import { HandheldMesh } from '../character/handheld';
 import { blendPose, clonePose, FREE_HANDS } from '../character/poses';
-import { createShortsMaterial, ShirtMaterial } from '../character/clothMaterial';
-import { createHairMaterial, createSkinMaterial } from '../character/surferMaterials';
+import { createHairMaterial } from '../character/surferMaterials';
 import { SurferRig } from '../character/SurferRig';
-import type { ShirtId, ShortsId } from '../core/gear';
 import { approach } from '../core/math';
-import type { Look, Role } from './Role';
+import type { BodyModel, DetailLevel } from './BodyModel';
+import type { Look, PrintId } from './looks';
+import type { Role } from './Role';
 
-export interface Wardrobe {
-  shorts: Record<ShortsId, CanvasTexture>;
-  shirts: Record<ShirtId, CanvasTexture>;
-}
+export type Wardrobe = Record<PrintId, CanvasTexture>;
 
-const TOO_SMALL_TO_SEE = ['Eyebrows', 'Eyelashes'];
+const GARMENTS = ['Tee', 'Tank', 'Shorts', 'Skirt'];
+const SMALL_FEATURES = ['Eyebrows', 'Eyelashes'];
+const CASTS_NO_SHADOW = ['Eyes', ...SMALL_FEATURES];
+const DETAIL_DISTANCE = { full: 4.5, middle: 16, features: 14 };
 const POSE_RATE = 10;
 const NO_LEAN = new Quaternion();
 
@@ -21,23 +22,25 @@ export class Person {
   role: Role | null = null;
   private readonly rig: SurferRig;
   private readonly meshes = new Map<string, SkinnedMesh>();
-  private readonly skin: MeshStandardMaterial;
-  private readonly hair: MeshStandardMaterial;
-  private readonly shorts: MeshStandardMaterial;
-  private readonly shirt = new ShirtMaterial();
+  private readonly hair: MeshStandardMaterial | null;
+  private readonly handheld = new HandheldMesh();
   private readonly pose = clonePose(FREE_HANDS);
   private readonly goal = clonePose(FREE_HANDS);
   private board: Group | null = null;
+  private level: DetailLevel = 0;
 
   constructor(
-    model: Object3D,
+    readonly model: BodyModel,
     private readonly wardrobe: Wardrobe,
   ) {
-    this.rig = new SurferRig(this.createBody(model));
-    this.skin = this.replaceMaterial('Body', createSkinMaterial);
-    this.hair = this.replaceMaterial('Hair', createHairMaterial);
-    this.shorts = this.replaceMaterial('Boardshorts', createShortsMaterial);
-    this.replaceMaterial('Shirt', () => this.shirt);
+    const body = model.createBody();
+    body.traverse((object) => {
+      if (object instanceof SkinnedMesh) this.meshes.set(object.name, object);
+    });
+    this.rig = new SurferRig(body);
+    this.hair = this.ownHair();
+    this.ownGarments();
+    this.group.add(this.handheld);
     this.group.visible = false;
   }
 
@@ -60,7 +63,7 @@ export class Person {
     this.group.visible = false;
   }
 
-  update(dt: number, time: number, isInView: boolean, castsShadow: boolean): void {
+  update(dt: number, time: number, distance: number, isInView: boolean, castsShadow: boolean): void {
     const { board, goal, group, pose, rig, role } = this;
     if (!role) return;
     group.visible = isInView;
@@ -71,45 +74,56 @@ export class Person {
     role.animate(goal, time);
     blendPose(pose, goal, approach(POSE_RATE, dt));
     rig.apply(pose, NO_LEAN);
-    for (const mesh of this.meshes.values()) mesh.castShadow = castsShadow && mesh.name !== 'Eyes';
+    this.showDetail(distance);
+    for (const mesh of this.meshes.values()) mesh.castShadow = castsShadow && !CASTS_NO_SHADOW.includes(mesh.name);
+    this.carry(role);
     board?.position.copy(role.position);
     board?.quaternion.copy(role.rotation);
   }
 
   dispose(): void {
-    this.skin.dispose();
-    this.hair.dispose();
-    this.shorts.dispose();
-    this.shirt.dispose();
+    this.hair?.dispose();
+    for (const name of GARMENTS) (this.meshes.get(name)?.material as GarmentMaterial | undefined)?.dispose();
   }
 
-  private createBody(model: Object3D): Object3D {
-    const body = clone(model);
-    const hidden: Object3D[] = [];
-    body.traverse((object) => {
-      if (!(object instanceof SkinnedMesh)) return;
-      if (TOO_SMALL_TO_SEE.includes(object.name)) hidden.push(object);
-      else this.meshes.set(object.name, object);
-    });
-    for (const mesh of hidden) mesh.removeFromParent();
-    return body;
-  }
-
-  private replaceMaterial(
-    name: string,
-    create: (source: MeshStandardMaterial) => MeshStandardMaterial,
-  ): MeshStandardMaterial {
-    const mesh = this.meshes.get(name)!;
-    mesh.material = create(mesh.material as MeshStandardMaterial);
+  private ownHair(): MeshStandardMaterial | null {
+    const mesh = this.meshes.get('Hair');
+    if (!mesh) return null;
+    mesh.material = createHairMaterial(mesh.material as MeshStandardMaterial);
     return mesh.material as MeshStandardMaterial;
   }
 
-  private wear({ hair, scale, shirt, shorts, skin }: Look): void {
-    this.skin.color.setRGB(...skin);
-    this.hair.color.setRGB(...hair);
-    this.shorts.map = this.wardrobe.shorts[shorts];
-    this.meshes.get('Shirt')!.visible = shirt !== 'none';
-    if (shirt !== 'none') this.shirt.print.value = this.wardrobe.shirts[shirt];
+  private ownGarments(): void {
+    for (const name of GARMENTS) {
+      const mesh = this.meshes.get(name);
+      if (mesh) mesh.material = (mesh.material as GarmentMaterial).another();
+    }
+  }
+
+  private showDetail(distance: number): void {
+    const { features, full, middle } = DETAIL_DISTANCE;
+    for (const name of SMALL_FEATURES) this.meshes.get(name)!.visible = distance < features;
+    const level = distance < full ? 0 : distance < middle ? 1 : 2;
+    if (level === this.level) return;
+    this.level = level;
+    for (const [name, mesh] of this.meshes) mesh.geometry = this.model.geometryOf(name, level);
+  }
+
+  private carry(role: Role): void {
+    this.handheld.show(role.carries ?? null);
+    if (role.carries) this.rig.holdInLeftHand(this.handheld);
+  }
+
+  private wear({ bottom, hair, scale, top }: Look): void {
+    this.hair?.color.setRGB(...hair);
+    for (const name of GARMENTS) {
+      const mesh = this.meshes.get(name);
+      if (!mesh) continue;
+      const garment = [top, bottom].find((worn) => worn?.name === name);
+      mesh.visible = !!garment;
+      if (garment) (mesh.material as GarmentMaterial).print.value = this.wardrobe[garment.print];
+    }
+    this.meshes.get('Chest')!.visible = top === null;
     this.group.scale.setScalar(scale);
   }
 }

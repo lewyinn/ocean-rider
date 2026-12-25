@@ -1,7 +1,8 @@
 import { Euler, Quaternion, Vector3 } from 'three';
 import { approach, clamp } from '../core/math';
 import { LINEUP_Z, type WaveField } from '../waves/WaveField';
-import { BOATS, type GroundPoint } from '../world/beachLayout';
+import { BOATS } from '../world/beachLayout';
+import type { GroundPoint } from '../world/places';
 import { floorHeight, shoreline } from '../world/terrainShape';
 
 type Phase = 'ashore' | 'sailing' | 'leaving';

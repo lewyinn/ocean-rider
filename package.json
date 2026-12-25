@@ -1,7 +1,7 @@
 {
   "name": "ocean-rider",
   "version": "1.0.0",
-  "description": "OCEAN RIDER - Surfing Simulator. A realistic 3D surfing game for the browser.",
+  "description": "OCEAN RIDER - A free-roaming 3D surfing game on a lively Balinese coast, for the browser.",
   "private": true,
   "type": "module",
   "scripts": {

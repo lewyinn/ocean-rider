@@ -3,8 +3,10 @@ import { clamp01, lerp, smooth } from '../core/math';
 export const COAST_REACH = 2400;
 
 const HEADLAND = { start: 2560, end: 3000, reach: 300, height: 85 };
-const BEACH_WIDTH = 62;
+const BEACH_WIDTH = 60;
 const BEACH_SLOPE = 0.056;
+const DUNE = { from: 48, height: 0.5 };
+const TOWN_INLAND_END = 145;
 const VOLCANO = { x: -1050, z: 2350, radius: 1350, height: 430 };
 
 const fade = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
@@ -66,9 +68,9 @@ function ridgeHeight(x: number, z: number, inland: number): number {
 
 function landHeight(x: number, z: number, inland: number): number {
   const beach = BEACH_SLOPE * Math.min(inland, BEACH_WIDTH);
-  const dune = smooth(BEACH_WIDTH * 0.75, BEACH_WIDTH * 1.3, inland) * (0.6 + 0.8 * noise(x * 0.03, z * 0.03));
-  const meadow = smooth(BEACH_WIDTH, BEACH_WIDTH + 160, inland) * 4 * layeredNoise(x * 0.008, z * 0.008, 3);
-  const hills = smooth(150, 1100, inland) * (24 + 150 * layeredNoise(x * 0.0019 + 3.1, z * 0.0019 + 1.7, 4));
+  const dune = smooth(DUNE.from, BEACH_WIDTH, inland) * DUNE.height;
+  const meadow = smooth(TOWN_INLAND_END, TOWN_INLAND_END + 110, inland) * 5 * layeredNoise(x * 0.008, z * 0.008, 3);
+  const hills = smooth(155, 1100, inland) * (24 + 150 * layeredNoise(x * 0.0019 + 3.1, z * 0.0019 + 1.7, 4));
   const cliffs = headland(x) * smooth(4, 85, inland) * HEADLAND.height * (0.55 + 0.9 * noise(x * 0.012, z * 0.012));
   return beach + dune + meadow + hills + ridgeHeight(x, z, inland) + cliffs + volcanoHeight(x, z);
 }

@@ -29,9 +29,6 @@ export class PlayerBot {
     hint: () => {},
     splash: () => {},
     footstep: () => {},
-    boarding: () => {},
-    rideStart: () => {},
-    rideEnd: () => {},
     landing: (landing) => this.landings.push(landing),
     wipeout: (reason) => this.wipeouts.push(reason),
   });
